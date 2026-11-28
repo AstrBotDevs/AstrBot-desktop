@@ -97,8 +97,6 @@ jobs:
         env:
           RUNTIME_MIRROR: ${{ vars.ASTRBOT_DESKTOP_RUNTIME_MIRROR_BASE_URL }}
           PUBLISH_RELEASE: ${{ inputs.publish_release }}
-          APPLE_CERTIFICATE: ${{ inputs.publish_release && secrets.APPLE_CERTIFICATE || '' }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ inputs.publish_release && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
           APPLE_ID: ${{ inputs.publish_release && secrets.APPLE_ID || '' }}
           APPLE_PASSWORD: ${{ inputs.publish_release && secrets.APPLE_PASSWORD || '' }}
           APPLE_TEAM_ID: ${{ inputs.publish_release && secrets.APPLE_TEAM_ID || '' }}
@@ -106,6 +104,7 @@ jobs:
           set -euo pipefail
           urls=(--runtime-base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${PREVIEW_TAG}")
           if [ "${PUBLISH_RELEASE}" != true ]; then
+            unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
             urls=(--runtime-base-url http://127.0.0.1:8765)
           elif [ -n "${RUNTIME_MIRROR}" ]; then
             urls=(--runtime-base-url "${RUNTIME_MIRROR}" "${urls[@]}")
