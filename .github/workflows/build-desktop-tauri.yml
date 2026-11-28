@@ -3,6 +3,10 @@ name: Build Desktop Tauri
 on:
   workflow_dispatch:
     inputs:
+      lightweight:
+        description: Build the lightweight Desktop preview with first-run onboarding
+        type: boolean
+        default: false
       source_git_url:
         description: AstrBot source git URL
         required: false
@@ -49,7 +53,17 @@ env:
   R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL || 'https://releases.astrbot.app' }}
 
 jobs:
+  lightweight:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.lightweight }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/build-desktop-lightweight.yml
+    with:
+      publish_release: ${{ inputs.publish_release }}
+    secrets: inherit
+
   resolve_build_context:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.lightweight }}
     name: Resolve Build Context
     runs-on: ubuntu-latest
     outputs:

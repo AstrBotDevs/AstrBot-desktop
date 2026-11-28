@@ -379,12 +379,12 @@ fn is_local_dashboard_host(host: &str) -> bool {
 }
 
 impl BackendState {
+    pub(crate) fn has_custom_backend_command(&self) -> bool {
+        custom_backend_command().is_some()
+    }
+
     pub(crate) fn resolve_launch_plan(&self, app: &AppHandle) -> Result<crate::LaunchPlan, String> {
-        if let Some(custom_cmd) = env::var("ASTRBOT_BACKEND_CMD")
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-        {
+        if let Some(custom_cmd) = custom_backend_command() {
             return launch_plan::resolve_custom_launch(custom_cmd);
         }
 
@@ -593,6 +593,13 @@ impl BackendState {
         drop(child_guard);
         Ok(Some(child_pid))
     }
+}
+
+fn custom_backend_command() -> Option<String> {
+    env::var("ASTRBOT_BACKEND_CMD")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 #[cfg(test)]

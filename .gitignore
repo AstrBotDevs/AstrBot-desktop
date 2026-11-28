@@ -11,6 +11,7 @@ runtime/
 # generated resources
 resources/backend/
 resources/webui/
+resources/lightweight/
 docs/plans/
 
 # rust/tauri build outputs

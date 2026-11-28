@@ -50,6 +50,8 @@
     CHECK_APP_UPDATE: 'desktop_bridge_check_app_update',
     INSTALL_APP_UPDATE: 'desktop_bridge_install_app_update',
     SET_STARTUP_THEME: 'desktop_bridge_set_startup_theme',
+    GET_LAUNCH_PREFERENCES: 'desktop_bridge_get_launch_preferences',
+    SAVE_LAUNCH_PREFERENCES: 'desktop_bridge_save_launch_preferences',
     SET_WINDOW_THEME: 'desktop_bridge_set_window_theme',
     MINIMIZE_WINDOW: 'desktop_bridge_minimize_window',
     TOGGLE_MAXIMIZE_WINDOW: 'desktop_bridge_toggle_maximize_window',
@@ -510,6 +512,24 @@
     }
   };
 
+  const applyDesktopLaunchDestination = (session) => {
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has('astrbot_launch')) return false;
+    url.searchParams.delete('astrbot_launch');
+    const previousHash = url.hash;
+    const isLandingPage = ['', '#/', '#/welcome', '#/auth/login', '#/auth/setup'].includes(previousHash);
+    if (isLandingPage) {
+      const preferences = session.launchPreferences;
+      if (session.onboardingRequired === true && preferences?.onboardingCompleted !== true) {
+        url.hash = '/chat/onboarding';
+      } else {
+        url.hash = preferences?.home === 'chat' ? '/chat' : '/welcome';
+      }
+    }
+    window.history.replaceState(window.history.state, '', url);
+    return url.hash !== previousHash;
+  };
+
   let desktopAuthRefreshPromise = null;
   const refreshDesktopAuthSession = () => {
     if (desktopAuthRefreshPromise) {
@@ -545,13 +565,14 @@
       // Changing the auth hash while that navigation is still in flight can leave
       // #app empty in WKWebView. Reload once after persisting the desktop session
       // so the dashboard starts with a stable token instead.
-      if (shouldReloadAfterDesktopAuthBootstrap()) {
+      const launchDestinationChanged = applyDesktopLaunchDestination(result);
+      if (shouldReloadAfterDesktopAuthBootstrap() || launchDestinationChanged) {
         window.location.reload();
         return result;
       }
       if (
         document.getElementById('app')?.hasChildNodes() &&
-        /^#\/auth\/(?:login|setup)(?:[/?]|$)/.test(window.location.hash || '')
+        /^#\/auth\/(?:login|setup)$/.test(window.location.hash || '')
       ) {
         window.location.hash = '/welcome';
       }
@@ -1210,6 +1231,21 @@
       isRuntimeBridgeEnabled(BRIDGE_COMMANDS.IS_DESKTOP_RUNTIME, true),
     getBackendState: () => invokeBridge(BRIDGE_COMMANDS.GET_BACKEND_STATE),
     refreshAuthSession: refreshDesktopAuthSession,
+    getLaunchPreferences: async () => {
+      try {
+        return await invoke(BRIDGE_COMMANDS.GET_LAUNCH_PREFERENCES);
+      } catch {
+        return null;
+      }
+    },
+    saveLaunchPreferences: async (home, completeOnboarding) => {
+      try {
+        await invoke(BRIDGE_COMMANDS.SAVE_LAUNCH_PREFERENCES, { home, completeOnboarding });
+        return { ok: true, reason: null };
+      } catch (error) {
+        return { ok: false, reason: String(error) };
+      }
+    },
     restartBackend: async (authToken = null) => {
       const normalizedToken =
         typeof authToken === 'string' && authToken ? authToken : getStoredAuthToken();

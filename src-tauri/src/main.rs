@@ -21,6 +21,7 @@ mod logging;
 mod packaged_webui;
 mod process_control;
 mod restart_backend_flow;
+mod runtime_download;
 mod runtime_paths;
 mod shell_locale;
 mod startup_mode;

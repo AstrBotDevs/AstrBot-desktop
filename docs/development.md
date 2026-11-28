@@ -146,7 +146,22 @@ beforeBuildCommand = pnpm run prepare:resources
 - R2 bucket、repository variables/secrets 和对象目录约定见 [`docs/environment-variables.md`](./environment-variables.md#4-发布ci-github-actions)。
 - 发布与 updater 相关行为依赖 `src-tauri/tauri.conf.json`、GitHub Actions workflow 以及 `scripts/ci/generate_tauri_latest_json.py`、`scripts/ci/publish_r2_release.py` 共同完成。
 
-## 8. 相关文档
+## 8. 轻量版预览
+
+在 **Build Desktop Tauri** 工作流启用 `lightweight` 可构建六个平台和架构的轻量版。`publish_release` 控制是否发布独立的 GitHub 预览 Release。启用后，安装器首次打开会从该 Release 下载其对应的运行时。可设置 `ASTRBOT_DESKTOP_RUNTIME_MIRROR_BASE_URL` 指向提供同一批归档的镜像，桌面端会优先尝试镜像，再回到 GitHub。仅上传 Actions 构件时，可在本地用 8765 端口提供构件内的运行时归档，再打开安装后的应用。
+
+本机可用以下命令构建预览包，并用第二个终端启动运行时服务器。
+
+```bash
+pnpm run build:lightweight --runtime-base-url http://127.0.0.1:8765
+python3 -m http.server 8765 --bind 127.0.0.1 --directory resources/lightweight
+```
+
+`build:lightweight` 从固定的 AstrBot Core 提交构建 Dashboard 和 Python 环境，并应用 [camera-2018 的首次使用引导](https://github.com/AstrBotDevs/AstrBot/pull/10329) 及桌面登录集成。安装器编入该运行时的 URL、大小和 SHA-256。首次打开时，Desktop 在用户目录下载和验证归档，验证成功后再启用缓存中的运行时。已安装的运行时可离线启动。运行时缓存与 `ASTRBOT_ROOT` 下的配置、插件和聊天记录分开存放。
+
+`prepare` 和 `bundle` 子命令可分别执行资源准备和安装器构建，便于在 macOS 打包前签名 Python 运行时。轻量预览通过 Release 页面手动安装新预览版本。需要完整离线安装包时，从常规 Desktop Release 下载。
+
+## 9. 相关文档
 
 - [`docs/architecture.md`](./architecture.md)：当前架构边界与主要流程。
 - [`docs/repository-structure.md`](./repository-structure.md)：仓库目录职责总览。

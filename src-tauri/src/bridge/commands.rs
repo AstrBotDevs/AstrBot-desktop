@@ -25,7 +25,7 @@ use crate::bridge::updater_types::{
     map_update_channel_ok, map_update_check_error, map_update_install_error, map_update_install_ok,
     DesktopAppUpdateChannelResult, DesktopAppUpdateCheckResult, DesktopAppUpdateResult,
 };
-use crate::desktop_settings::{self, StartupTheme};
+use crate::desktop_settings::{self, DesktopHome, LaunchPreferences, StartupTheme};
 use crate::{
     append_desktop_log, restart_backend_flow, runtime_paths, shell_locale, tray, update_channel,
     AtomicFlagGuard, BackendBridgeResult, BackendBridgeState, BackendState,
@@ -288,6 +288,10 @@ pub(crate) fn desktop_bridge_get_backend_state(app_handle: AppHandle) -> Backend
 pub(crate) async fn desktop_bridge_get_auth_token(
     app_handle: AppHandle,
 ) -> DesktopAuthBridgeResult {
+    let launch_preferences = app_handle
+        .state::<crate::DesktopSettingsCache>()
+        .get()
+        .launch_preferences();
     let task_result = tauri::async_runtime::spawn_blocking(move || {
         let state = app_handle.state::<BackendState>();
         state.request_desktop_auth_session()
@@ -299,12 +303,16 @@ pub(crate) async fn desktop_bridge_get_auth_token(
             ok: true,
             token: Some(session.token),
             username: Some(session.username),
+            onboarding_required: session.onboarding_required,
+            launch_preferences,
             reason: None,
         },
         Ok(None) => DesktopAuthBridgeResult {
             ok: false,
             token: None,
             username: None,
+            onboarding_required: false,
+            launch_preferences,
             reason: Some("Desktop passwordless authentication is unavailable.".to_string()),
         },
         Err(join_error) => {
@@ -319,6 +327,8 @@ pub(crate) async fn desktop_bridge_get_auth_token(
                 ok: false,
                 token: None,
                 username: None,
+                onboarding_required: false,
+                launch_preferences,
                 reason: Some("Desktop authentication task failed.".to_string()),
             }
         }
@@ -559,6 +569,38 @@ pub(crate) fn desktop_bridge_dashboard_loaded(
             crate::app_runtime::dashboard_loaded(app, revision);
         }
     })
+}
+
+#[tauri::command]
+pub(crate) fn desktop_bridge_get_launch_preferences(
+    webview: tauri::Webview,
+) -> Result<LaunchPreferences, String> {
+    if !is_main_dashboard(&webview) {
+        return Err("The desktop Dashboard is required.".into());
+    }
+    Ok(webview
+        .app_handle()
+        .state::<crate::DesktopSettingsCache>()
+        .get()
+        .launch_preferences())
+}
+
+#[tauri::command]
+pub(crate) fn desktop_bridge_save_launch_preferences(
+    webview: tauri::Webview,
+    home: DesktopHome,
+    complete_onboarding: bool,
+) -> Result<(), String> {
+    if !is_main_dashboard(&webview) {
+        return Err("The desktop Dashboard is required.".into());
+    }
+    let root = runtime_paths::default_packaged_root_dir();
+    webview
+        .app_handle()
+        .state::<crate::DesktopSettingsCache>()
+        .update(|_| {
+            desktop_settings::write_launch_preferences(root.as_deref(), home, complete_onboarding)
+        })
 }
 
 #[tauri::command]

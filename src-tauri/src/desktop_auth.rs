@@ -33,6 +33,7 @@ impl fmt::Debug for DesktopSessionSecret {
 pub(crate) struct DesktopAuthSession {
     pub(crate) token: String,
     pub(crate) username: String,
+    pub(crate) onboarding_required: bool,
 }
 
 #[cfg(test)]

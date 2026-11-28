@@ -376,6 +376,27 @@ fn validate_packaged_resource_candidate_after_install(
     )
 }
 
+fn downloaded_resource_candidate(root: &Path) -> PackagedResourceCandidate {
+    PackagedResourceCandidate {
+        label: "downloaded runtime",
+        backend_dir: root.join(BACKEND_RESOURCE_ALIAS),
+        webui_dir: root.join(WEBUI_RESOURCE_ALIAS),
+    }
+}
+
+pub(crate) fn validate_downloaded_resources(
+    root: &Path,
+    expected_desktop_version: &str,
+    manifest_sha256: &str,
+) -> Result<(), String> {
+    validate_packaged_resource_candidate(
+        downloaded_resource_candidate(root),
+        expected_desktop_version,
+        manifest_sha256,
+    )
+    .map(|_| ())
+}
+
 pub(crate) fn validate_packaged_resources_after_install(
     app: &AppHandle,
     expected_desktop_version: &str,
@@ -500,13 +521,19 @@ where
     }
 
     let expected_desktop_version = app.package_info().version.to_string();
-    let candidates = [
-        PackagedResourceLocation::Direct,
-        PackagedResourceLocation::UpdaterStaging,
-    ]
-    .into_iter()
-    .map(|location| resolve_packaged_resource_candidate(app, location))
-    .collect::<Vec<_>>();
+    let candidates = if let Some(descriptor) = crate::runtime_download::descriptor() {
+        vec![Ok(downloaded_resource_candidate(
+            &descriptor.cache_path(app)?,
+        ))]
+    } else {
+        [
+            PackagedResourceLocation::Direct,
+            PackagedResourceLocation::UpdaterStaging,
+        ]
+        .into_iter()
+        .map(|location| resolve_packaged_resource_candidate(app, location))
+        .collect()
+    };
     let selected = match select_packaged_resources(
         &expected_desktop_version,
         PACKAGED_RUNTIME_MANIFEST_SHA256,

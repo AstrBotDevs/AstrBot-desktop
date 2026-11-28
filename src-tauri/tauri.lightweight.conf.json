@@ -1,0 +1,12 @@
+{
+  "build": {
+    "beforeBuildCommand": ""
+  },
+  "bundle": {
+    "createUpdaterArtifacts": false,
+    "resources": {
+      "../resources/backend": null,
+      "../resources/webui": null
+    }
+  }
+}

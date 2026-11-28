@@ -11,7 +11,8 @@
     "prepare:backend": "node scripts/prepare-resources.mjs backend",
     "prepare:resources": "node scripts/prepare-resources.mjs all",
     "dev": "tauri dev",
-    "build": "tauri build"
+    "build": "tauri build",
+    "build:lightweight": "python3 scripts/ci/build_lightweight.py"
   },
   "devDependencies": {
     "@tauri-apps/cli": "2.10.0",

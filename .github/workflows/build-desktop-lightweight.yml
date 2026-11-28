@@ -1,0 +1,167 @@
+name: Build Lightweight Desktop
+
+on:
+  workflow_call:
+    inputs:
+      publish_release:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  PREVIEW_TAG: desktop-lightweight-${{ github.run_id }}
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows-x64
+            runner: windows-2022
+          - target: windows-arm64
+            runner: windows-11-arm
+          - target: macos-x64
+            runner: macos-15-intel
+          - target: macos-arm64
+            runner: macos-latest
+          - target: linux-x64
+            runner: ubuntu-24.04
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: '-C target-cpu=x86-64'
+      CFLAGS_x86_64_unknown_linux_gnu: '-march=x86-64 -mtune=generic'
+      CXXFLAGS_x86_64_unknown_linux_gnu: '-march=x86-64 -mtune=generic'
+      APPIMAGE_EXTRACT_AND_RUN: '1'
+      NO_STRIP: '1'
+      ASTRBOT_DESKTOP_CRYPTOGRAPHY_FALLBACK_VERSIONS: ${{ vars.ASTRBOT_DESKTOP_CRYPTOGRAPHY_FALLBACK_VERSIONS || '' }}
+      ASTRBOT_DESKTOP_WINDOWS_ARM_BACKEND_ARCH: ${{ vars.ASTRBOT_DESKTOP_WINDOWS_ARM_BACKEND_ARCH || '' }}
+    steps:
+      - uses: actions/checkout@v6.0.2
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - uses: ./.github/actions/setup-desktop-build
+      - name: Prepare Core, Python and Dashboard
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: pnpm run build:lightweight prepare
+
+      - name: Sign the macOS runtime
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+        run: |
+          set -euo pipefail
+          if [ -z "${APPLE_CERTIFICATE}" ]; then
+            if [ "${PUBLISH_RELEASE}" = true ]; then
+              echo "::error::Publishing requires a Developer ID certificate for the macOS runtime."
+              exit 1
+            fi
+            exit 0
+          fi
+          cert="${RUNNER_TEMP}/astrbot-lightweight.p12"
+          keychain="${RUNNER_TEMP}/astrbot-lightweight.keychain"
+          trap 'rm -f "${cert}"' EXIT
+          printf '%s' "${APPLE_CERTIFICATE}" | base64 --decode > "${cert}"
+          security create-keychain -p "${KEYCHAIN_PASSWORD}" "${keychain}"
+          security default-keychain -s "${keychain}"
+          security set-keychain-settings -lut 21600 "${keychain}"
+          security unlock-keychain -p "${KEYCHAIN_PASSWORD}" "${keychain}"
+          security import "${cert}" -P "${APPLE_CERTIFICATE_PASSWORD}" -A -t cert -f pkcs12 -k "${keychain}"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASSWORD}" "${keychain}"
+          identity="$(security find-identity -v -p codesigning "${keychain}" | awk '/Developer ID Application/ {print $2; exit}')"
+          test -n "${identity}"
+          export APPLE_SIGNING_IDENTITY="${identity}"
+          echo "APPLE_SIGNING_IDENTITY=${identity}" >> "${GITHUB_ENV}"
+          bash scripts/ci/codesign-macos-nested.sh resources/backend src-tauri/entitlements.plist
+
+      - name: Smoke test the prepared backend
+        shell: bash
+        env:
+          PACKAGE_TARGET: ${{ matrix.target }}
+        run: node scripts/ci/backend-smoke-test.mjs --label "${PACKAGE_TARGET}"
+
+      - name: Build installer and runtime archive
+        shell: bash
+        env:
+          RUNTIME_MIRROR: ${{ vars.ASTRBOT_DESKTOP_RUNTIME_MIRROR_BASE_URL }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          urls=(--runtime-base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${PREVIEW_TAG}")
+          if [ "${PUBLISH_RELEASE}" != true ]; then
+            urls=(--runtime-base-url http://127.0.0.1:8765)
+          elif [ -n "${RUNTIME_MIRROR}" ]; then
+            urls=(--runtime-base-url "${RUNTIME_MIRROR}" "${urls[@]}")
+          fi
+          if [ "${RUNNER_OS}" = macOS ]; then
+            pnpm run build:lightweight bundle "${urls[@]}" --bundles app
+            app="src-tauri/target/release/bundle/macos/AstrBot.app"
+            staging="$(mktemp -d)"
+            ditto "${app}" "${staging}/AstrBot.app"
+            ln -s /Applications "${staging}/Applications"
+            version="$(node -p "require('./package.json').version")"
+            mkdir -p src-tauri/target/release/bundle/dmg
+            dmg="src-tauri/target/release/bundle/dmg/AstrBot_${version}_$(uname -m)_lightweight.dmg"
+            hdiutil create -volname AstrBot -srcfolder "${staging}" -format UDZO "${dmg}"
+            hdiutil verify "${dmg}"
+          else
+            pnpm run build:lightweight bundle "${urls[@]}"
+          fi
+
+      - name: Upload lightweight installer and its matching runtime
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: desktop-lightweight-${{ matrix.target }}
+          if-no-files-found: error
+          path: |
+            resources/lightweight/AstrBot-runtime-*.tar.gz
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/dmg/*.dmg
+            src-tauri/target/release/bundle/deb/*.deb
+            src-tauri/target/release/bundle/rpm/*.rpm
+            src-tauri/target/release/bundle/appimage/*.AppImage
+
+  release:
+    name: Publish lightweight preview
+    if: inputs.publish_release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8.0.1
+        with:
+          pattern: desktop-lightweight-*
+          path: lightweight-assets
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v3.0.0
+        with:
+          tag_name: ${{ env.PREVIEW_TAG }}
+          target_commitish: ${{ github.sha }}
+          name: AstrBot Lightweight Desktop Preview
+          body: |
+            Choose the installer for your operating system. AstrBot downloads the matching runtime when it first opens. The runtime archives below are downloaded by the app.
+          prerelease: true
+          make_latest: false
+          files: lightweight-assets/**/*
+          fail_on_unmatched_files: true

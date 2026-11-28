@@ -123,6 +123,10 @@
         animation: slide 1.25s ease-in-out infinite;
       }
 
+      .bar.determinate {
+        animation: none;
+      }
+
       .status {
         margin-top: 12px;
         display: flex;
@@ -164,6 +168,8 @@
 
       .repair-action {
         margin-top: 16px;
+        display: grid;
+        gap: 8px;
       }
 
       .repair-action button {
@@ -220,6 +226,7 @@
           <span id="startup-status" role="status" aria-live="polite"></span>
         </div>
         <div class="repair-action">
+          <button id="startup-retry" type="button" hidden></button>
           <button id="startup-repair-install" type="button" hidden></button>
         </div>
       </section>
@@ -231,8 +238,10 @@
         const desc = document.getElementById("startup-desc");
         const status = document.getElementById("startup-status");
         const repairButton = document.getElementById("startup-repair-install");
+        const retryButton = document.getElementById("startup-retry");
+        const progressBar = document.querySelector(".bar");
         const panel = document.querySelector(".panel");
-        if (!title || !desc || !status || !repairButton || !panel) return;
+        if (!title || !desc || !status || !repairButton || !retryButton || !progressBar || !panel) return;
         if (!window.astrbot || !window.astrbot.startupShell) return;
 
         const startupShell = window.astrbot.startupShell;
@@ -247,6 +256,18 @@
         };
 
         const localeKey = resolveLocaleKey();
+        const english = localeKey === "en";
+        const invoke = window.__TAURI_INTERNALS__?.invoke;
+        retryButton.textContent = english ? "Retry download" : "重试下载";
+        retryButton.addEventListener("click", async () => {
+          retryButton.disabled = true;
+          try {
+            await invoke("retry_runtime_startup");
+          } catch (error) {
+            status.textContent = String(error);
+            retryButton.disabled = false;
+          }
+        });
         const resolveStartupCopy = (mode) => {
           const languageCopy = STARTUP_COPY[localeKey] || STARTUP_COPY.zh;
           return languageCopy[mode] || languageCopy[STARTUP_MODES.LOADING];
@@ -271,7 +292,9 @@
           const isEnglish = localeKey === "en";
           repairButton.disabled = true;
           status.textContent = isEnglish ? "Opening download page..." : "正在打开下载页面...";
-          const result = await window.astrbotDesktop?.openRepairInstall();
+          const result = await (window.astrbotDesktop?.openRepairInstall() ??
+            invoke?.("desktop_bridge_open_repair_install"))
+            ?.catch((error) => ({ ok: false, reason: String(error) }));
           if (result?.ok) {
             status.textContent = isEnglish
               ? "Download page opened. Run the full installer, then restart AstrBot Desktop."
@@ -301,8 +324,35 @@
             ? "Resolve the issue above, then restart AstrBot Desktop."
             : "请按上方提示处理后，重新启动 AstrBot 桌面端。";
           setRepairInstallAvailable(window.__astrbotStartupRepairAvailable === true);
+          retryButton.hidden = window.__astrbotRuntimeRetryAvailable !== true;
+          retryButton.disabled = false;
+        };
+        window.__astrbotShowRuntimeProgress = ({ phase, bytes, total }) => {
+          panel.classList.remove("error");
+          retryButton.hidden = true;
+          repairButton.hidden = true;
+          const downloading = phase === "downloading";
+          progressBar.classList.toggle("determinate", downloading);
+          progressBar.style.width = downloading ? `${Math.floor(bytes / total * 100)}%` : "";
+          if (downloading) {
+            const size = (value) => (value / 1e6).toFixed(1);
+            title.textContent = english ? "Setting up AstrBot" : "正在安装 AstrBot";
+            desc.textContent = english
+              ? "Downloading the runtime for this version. This is needed only once."
+              : "正在下载此版本所需的运行环境，只需下载一次。";
+            status.textContent = english
+              ? `Downloaded ${size(bytes)} / ${size(total)} MB`
+              : `已下载 ${size(bytes)} / ${size(total)} MB`;
+          } else if (phase === "installing") {
+            status.textContent = english ? "Installing the verified runtime…" : "正在安装已验证的运行环境…";
+          } else {
+            applyStartupMode(STARTUP_MODES.LOADING);
+          }
         };
         applyStartupMode(STARTUP_MODES.LOADING);
+        if (window.__astrbotRuntimeProgress) {
+          window.__astrbotShowRuntimeProgress(window.__astrbotRuntimeProgress);
+        }
         if (typeof window.__astrbotPendingStartupError === "string") {
           window.__astrbotShowStartupError(window.__astrbotPendingStartupError);
         }

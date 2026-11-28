@@ -112,6 +112,8 @@ pub(crate) struct DesktopAuthBridgeResult {
     pub(crate) ok: bool,
     pub(crate) token: Option<String>,
     pub(crate) username: Option<String>,
+    pub(crate) onboarding_required: bool,
+    pub(crate) launch_preferences: crate::desktop_settings::LaunchPreferences,
     pub(crate) reason: Option<String>,
 }
 

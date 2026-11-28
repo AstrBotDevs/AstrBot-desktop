@@ -61,10 +61,11 @@ function runBootstrap(source, authResults, sharedState = {}) {
   };
   const localStorage = makeStorage(localValues);
   const sessionStorage = makeStorage(sessionValues);
+  const initialUrl = new URL(sharedState.href ?? 'http://127.0.0.1:6185/#/auth/login');
   const location = {
-    href: 'http://127.0.0.1:6185/#/auth/login',
-    origin: 'http://127.0.0.1:6185',
-    hash: '#/auth/login',
+    href: initialUrl.href,
+    origin: initialUrl.origin,
+    hash: initialUrl.hash,
     assign() {},
     replace() {},
     reload() {
@@ -105,6 +106,12 @@ function runBootstrap(source, authResults, sharedState = {}) {
     localStorage,
     sessionStorage,
     location,
+    history: {
+      replaceState(_state, _unused, url) {
+        location.href = url.href;
+        location.hash = url.hash;
+      },
+    },
     open: () => null,
     addEventListener: sharedState.addEventListener ?? (() => {}),
     setTimeout: sharedState.setTimeout,
@@ -503,4 +510,28 @@ test('bridge bootstrap transport placeholders are backed by the shared contract'
   assert.match(source, /if \(typeof window === 'undefined'\) return;/);
   assert.match(source, /\{CHAT_TRANSPORT_MODE_STORAGE_KEY\}/);
   assert.match(source, /\{CHAT_TRANSPORT_MODE_WEBSOCKET\}/);
+});
+
+
+test('desktop routes the cold launch once and preserves a link with an explicit destination', async () => {
+  const source = await readFile(bootstrapPath, 'utf8');
+  for (const [hash, onboardingRequired, onboardingCompleted, home, expected] of [
+    ['#/auth/login', true, false, 'bot', '#/chat/onboarding'],
+    ['#/welcome', true, true, 'chat', '#/chat'],
+    ['#/', false, false, 'bot', '#/welcome'],
+    ['#/chat/session-42', true, false, 'bot', '#/chat/session-42'],
+    ['#/auth/login?redirect=%2Fextension', false, false, 'chat', '#/auth/login?redirect=%2Fextension'],
+  ]) {
+    const runtime = runBootstrap(source, [{
+      ok: true,
+      token: 'jwt',
+      username: 'astrbot',
+      onboardingRequired,
+      launchPreferences: { onboardingCompleted, home },
+    }], { href: `http://127.0.0.1:6185/?astrbot_bundle=payload&astrbot_launch=1${hash}` });
+    await flushAsyncWork();
+    assert.equal(runtime.window.location.hash, expected);
+    assert.equal(new URL(runtime.window.location.href).search, '?astrbot_bundle=payload');
+    assert.equal(runtime.navigation.reloads, 1);
+  }
 });

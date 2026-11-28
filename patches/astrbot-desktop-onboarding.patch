@@ -1,0 +1,5112 @@
+diff --git a/astrbot/core/config/astrbot_config.py b/astrbot/core/config/astrbot_config.py
+index 6e2d999..bbe11da 100644
+--- a/astrbot/core/config/astrbot_config.py
++++ b/astrbot/core/config/astrbot_config.py
+@@ -65,7 +65,9 @@ class AstrBotConfig(dict):
+ 
+         if not self.check_exist():
+             """不存在时载入默认配置"""
+-            self.update(default_config)
++            self.update(copy.deepcopy(default_config))
++            if default_config is DEFAULT_CONFIG:
++                self["dashboard"]["onboarding_pending"] = True
+             self.save_config(indent=4)
+             object.__setattr__(self, "first_deploy", True)  # 标记第一次部署
+ 
+diff --git a/astrbot/core/config/default.py b/astrbot/core/config/default.py
+index ee659fe..8232e2c 100644
+--- a/astrbot/core/config/default.py
++++ b/astrbot/core/config/default.py
+@@ -259,6 +259,7 @@ DEFAULT_CONFIG = {
+         "pbkdf2_password": "",
+         "password_storage_upgraded": False,
+         "password_change_required": False,
++        "onboarding_pending": False,
+         "jwt_secret": "",
+         "host": "0.0.0.0",
+         "port": 6185,
+diff --git a/astrbot/dashboard/services/auth_service.py b/astrbot/dashboard/services/auth_service.py
+index f8060c0..db79169 100644
+--- a/astrbot/dashboard/services/auth_service.py
++++ b/astrbot/dashboard/services/auth_service.py
+@@ -167,10 +167,16 @@ class AuthService:
+                 "change_pwd_hint": False,
+                 "md5_pwd_hint": False,
+                 "password_upgrade_required": False,
++                "onboarding_required": self.is_onboarding_pending(),
+             },
+             jwt_token=token,
+         )
+ 
++    def is_onboarding_pending(self) -> bool:
++        return self.config["dashboard"].get("onboarding_pending") is True and not any(
++            self.config.get(key) for key in ("platform", "provider", "provider_sources")
++        )
++
+     async def totp_setup(self, post_data: object) -> AuthServiceResult:
+         if isinstance(post_data, dict) and post_data.get("secret"):
+             secret = post_data["secret"]
+@@ -261,11 +267,14 @@ class AuthService:
+         except ValueError as exc:
+             return self.error(str(exc))
+ 
++        # Only a newly created configuration opts in; upgrades default to false.
++        onboarding_required = self.is_onboarding_pending()
+         username = new_username.strip()
+         self.config["dashboard"]["username"] = username
+         set_dashboard_password_hashes(self.config, new_password)
+         await set_password_storage_upgraded(self.db, self.config, True)
+         await set_password_change_required(self.db, self.config, False)
++        self.config["dashboard"]["onboarding_pending"] = False
+         self.config.save_config()
+ 
+         token = self.generate_jwt(username)
+@@ -276,6 +285,7 @@ class AuthService:
+                 "change_pwd_hint": False,
+                 "md5_pwd_hint": False,
+                 "password_upgrade_required": False,
++                "onboarding_required": onboarding_required,
+             },
+             message="Setup completed successfully",
+             jwt_token=token,
+diff --git a/dashboard/package.json b/dashboard/package.json
+index 32901e4..4e6ed85 100644
+--- a/dashboard/package.json
++++ b/dashboard/package.json
+@@ -24,7 +24,7 @@
+     "@tiptap/vue-3": "2.1.7",
+     "apexcharts": "3.42.0",
+     "axios": "1.13.5",
+-    "axios-mock-adapter": "^1.22.0",
++    "canvas-confetti": "1.9.4",
+     "chance": "1.1.11",
+     "date-fns": "2.30.0",
+     "dompurify": "^3.3.2",
+@@ -55,6 +55,7 @@
+     "@hey-api/openapi-ts": "0.60.0",
+     "@mdi/font": "7.4.47",
+     "@rushstack/eslint-patch": "1.3.3",
++    "@types/canvas-confetti": "^1.9.0",
+     "@types/chance": "1.1.3",
+     "@types/dompurify": "^3.0.5",
+     "@types/node": "^20.5.7",
+diff --git a/dashboard/pnpm-lock.yaml b/dashboard/pnpm-lock.yaml
+index a95e59f..acc57f5 100644
+--- a/dashboard/pnpm-lock.yaml
++++ b/dashboard/pnpm-lock.yaml
+@@ -33,9 +33,9 @@ importers:
+       axios:
+         specifier: 1.13.5
+         version: 1.13.5
+-      axios-mock-adapter:
+-        specifier: ^1.22.0
+-        version: 1.22.0(axios@1.13.5)
++      canvas-confetti:
++        specifier: 1.9.4
++        version: 1.9.4
+       chance:
+         specifier: 1.1.11
+         version: 1.1.11
+@@ -121,6 +121,9 @@ importers:
+       '@rushstack/eslint-patch':
+         specifier: 1.3.3
+         version: 1.3.3
++      '@types/canvas-confetti':
++        specifier: ^1.9.0
++        version: 1.9.0
+       '@types/chance':
+         specifier: 1.1.3
+         version: 1.1.3
+@@ -862,6 +865,9 @@ packages:
+       '@tiptap/pm': ^2.0.0
+       vue: ^3.0.0
+ 
++  '@types/canvas-confetti@1.9.0':
++    resolution: {integrity: sha512-aBGj/dULrimR1XDZLtG9JwxX1b4HPRF6CX9Yfwh3NvstZEm1ZL7RBnel4keCPSqs1ANRu1u2Aoz9R+VmtjYuTg==}
++
+   '@types/chance@1.1.3':
+     resolution: {integrity: sha512-X6c6ghhe4/sQh4XzcZWSFaTAUOda38GQHmq9BUanYkOE/EO7ZrkazwKmtsj3xzTjkLWmwULE++23g3d3CCWaWw==}
+ 
+@@ -1299,11 +1305,6 @@ packages:
+   asynckit@0.4.0:
+     resolution: {integrity: sha512-Oei9OH4tRh0YqU3GxhX79dM/mwVgvbZJaSNaRk+bshkj0S5cfHcgYakreBjrHwatXKbz+IoIdYLxrKim2MjW0Q==}
+ 
+-  axios-mock-adapter@1.22.0:
+-    resolution: {integrity: sha512-dmI0KbkyAhntUR05YY96qg2H6gg0XMl2+qTW0xmYg6Up+BFBAJYRLROMXRdDEL06/Wqwa0TJThAYvFtSFdRCZw==}
+-    peerDependencies:
+-      axios: '>= 0.17.0'
+-
+   axios@1.13.5:
+     resolution: {integrity: sha512-cz4ur7Vb0xS4/KUN0tPWe44eqxrIu31me+fbang3ijiNscE129POzipJJA6zniq2C/Z6sJCjMimjS8Lc/GAs8Q==}
+ 
+@@ -1372,6 +1373,9 @@ packages:
+   caniuse-lite@1.0.30001778:
+     resolution: {integrity: sha512-PN7uxFL+ExFJO61aVmP1aIEG4i9whQd4eoSCebav62UwDyp5OHh06zN4jqKSMePVgxHifCw1QJxdRkA1Pisekg==}
+ 
++  canvas-confetti@1.9.4:
++    resolution: {integrity: sha512-yxQbJkAVrFXWNbTUjPqjF7G+g6pDotOUHGbkZq2NELZUMDpiJ85rIEazVb8GTaAptNW2miJAXbs1BtioA251Pw==}
++
+   ccount@2.0.1:
+     resolution: {integrity: sha512-eyrF0jiFpY+3drT6383f1qhkbGsLSifNAjA61IUjZjmLCWjItY6LB9ft9YhoDgwfmclB2zhu51Lc7+95b8NRAg==}
+ 
+@@ -2092,10 +2096,6 @@ packages:
+     resolution: {integrity: sha512-ZMERYes6pDydyuGidse7OsHxtbI7WVeUEozgR/g7rd0xUimYNlvZRE/K2MgZTjWy725IfelLeVcEM97mmtRGXw==}
+     engines: {node: '>=8'}
+ 
+-  is-buffer@2.0.5:
+-    resolution: {integrity: sha512-i2R6zNFDwgEHJyQUtJEk0XFi1i0dPFn/oqjK3/vPCcDeJvW5NQ83V8QbicfF1SupOaB0h8ntgBC2YiE7dfyctQ==}
+-    engines: {node: '>=4'}
+-
+   is-core-module@2.16.1:
+     resolution: {integrity: sha512-UfoeMA6fIJ8wTYFEUjelnaGI67v6+N7qXJEvQuIGa99l4xsCruSYOVSQ0uPANn4dAzm8lkYPaKLrrijLq7x23w==}
+     engines: {node: '>= 0.4'}
+@@ -2288,9 +2288,6 @@ packages:
+   mdast-util-to-hast@13.2.1:
+     resolution: {integrity: sha512-cctsq2wp5vTsLIcaymblUriiTcZd0CwWtCbLvrOzYCDZoWyMNV8sZ7krj09FSnsiJi3WVsHLM4k6Dq/yaPyCXA==}
+ 
+-  mdurl@2.0.0:
+-    resolution: {integrity: sha512-Lf+9+2r+Tdp5wXDXC4PcIBjTDtq4UKjCPMQhKIuzpJNW0b96kVqSwW0bT7FhRSfmAiFYgP+SCRvdrDozfh0U5w==}
+-
+   mdurl@2.1.0:
+     resolution: {integrity: sha512-1+HBaOx0zi/dQWht8rNv9MYf9qqpqL/kxI0hXImU6Y547zM6Sni8BQibt7ifgMcYtQg41ao3Ivd6cnSM86inpg==}
+ 
+@@ -3843,6 +3840,8 @@ snapshots:
+       '@tiptap/pm': 2.27.2
+       vue: 3.3.4
+ 
++  '@types/canvas-confetti@1.9.0': {}
++
+   '@types/chance@1.1.3': {}
+ 
+   '@types/d3-array@3.2.2': {}
+@@ -4404,12 +4403,6 @@ snapshots:
+ 
+   asynckit@0.4.0: {}
+ 
+-  axios-mock-adapter@1.22.0(axios@1.13.5):
+-    dependencies:
+-      axios: 1.13.5
+-      fast-deep-equal: 3.1.3
+-      is-buffer: 2.0.5
+-
+   axios@1.13.5:
+     dependencies:
+       follow-redirects: 1.15.11
+@@ -4487,6 +4480,8 @@ snapshots:
+ 
+   caniuse-lite@1.0.30001778: {}
+ 
++  canvas-confetti@1.9.4: {}
++
+   ccount@2.0.1: {}
+ 
+   chalk@4.1.2:
+@@ -5265,8 +5260,6 @@ snapshots:
+     dependencies:
+       binary-extensions: 2.3.0
+ 
+-  is-buffer@2.0.5: {}
+-
+   is-core-module@2.16.1:
+     dependencies:
+       hasown: 2.0.2
+@@ -5404,7 +5397,7 @@ snapshots:
+       argparse: 2.0.1
+       entities: 4.5.0
+       linkify-it: 5.0.1
+-      mdurl: 2.0.0
++      mdurl: 2.1.0
+       punycode.js: 2.3.1
+       uc.micro: 2.1.0
+ 
+@@ -5439,8 +5432,6 @@ snapshots:
+       unist-util-visit: 5.1.0
+       vfile: 6.0.3
+ 
+-  mdurl@2.0.0: {}
+-
+   mdurl@2.1.0: {}
+ 
+   merge-stream@2.0.0: {}
+diff --git a/dashboard/src/api/generated/openapi-v1/sdk.gen.ts b/dashboard/src/api/generated/openapi-v1/sdk.gen.ts
+index 878d0a7..d046d37 100644
+--- a/dashboard/src/api/generated/openapi-v1/sdk.gen.ts
++++ b/dashboard/src/api/generated/openapi-v1/sdk.gen.ts
+@@ -37,6 +37,7 @@ export const getAuthSetupStatus = <ThrowOnError extends boolean = false>(options
+ 
+ /**
+  * Complete first-run dashboard account setup
++ * Successful responses include data.onboarding_required, true only for a new installation without configured models or platforms. Missing or false means no automatic onboarding.
+  */
+ export const setupAuth = <ThrowOnError extends boolean = false>(options: OptionsLegacyParser<SetupAuthData, ThrowOnError>) => {
+     return (options?.client ?? client).post<SetupAuthResponse, SetupAuthError, ThrowOnError>({
+diff --git a/dashboard/src/components/chat/Chat.vue b/dashboard/src/components/chat/Chat.vue
+index 6a98ccd..f2ec235 100644
+--- a/dashboard/src/components/chat/Chat.vue
++++ b/dashboard/src/components/chat/Chat.vue
+@@ -3,12 +3,13 @@
+     v-if="props.active"
+     class="chat-ui"
+     :style="{
+-      '--astrbot-chat-sidebar-width': `${isMobile ? 0 : isSidebarCollapsed ? 56 : 245}px`,
++      '--astrbot-chat-sidebar-width': `${isMobile || isOnboardingWorkspace ? 0 : isSidebarCollapsed ? 56 : 245}px`,
+       '--astrbot-workbench-preferred-width': chatHeader.workbenchWidth ? `${chatHeader.workbenchWidth}px` : undefined,
+     }"
+     :class="{ 'is-dark': isDark, 'sidebar-collapsed': isSidebarCollapsed }"
+   >
+     <v-navigation-drawer
++      v-if="!isOnboardingWorkspace"
+       class="chat-sidebar"
+       :class="{ collapsed: isSidebarCollapsed, 'sidebar-page-navigation': sidebarNavigation, 'chat-sidebar--paired': pairedNavigation }"
+       :model-value="isMobile ? mobileDrawer.open : true"
+@@ -168,7 +169,9 @@
+             class="session-item"
+             :class="{
+               active:
+-                !isProviderWorkspace && currSessionId === session.session_id,
++                !isProviderWorkspace &&
++                !isOnboardingWorkspace &&
++                currSessionId === session.session_id,
+               running: isSessionRunning(session.session_id),
+             }"
+             role="button"
+@@ -269,7 +272,7 @@
+     >
+       <transition name="drop-fade">
+         <div
+-          v-if="isDragging && !isProviderWorkspace"
++          v-if="isDragging && !isProviderWorkspace && !isOnboardingWorkspace"
+           class="chat-drop-overlay"
+         >
+           <div class="chat-drop-overlay-content">
+@@ -292,6 +295,15 @@
+         />
+       </section>
+ 
++      <section v-else-if="isOnboardingWorkspace" class="onboarding-workspace-shell">
++        <OnboardingSetup
++          :key="onboardingMountKey"
++          @model-saved="handleOnboardingModelSaved"
++          @session-created="handleOnboardingSessionCreated"
++          @open-session="handleOnboardingOpenSession"
++        />
++      </section>
++
+       <ProjectView
+         v-else-if="selectedProject"
+         :project="selectedProject"
+@@ -625,6 +637,7 @@
+ <script setup lang="ts">
+ import {
+   computed,
++  defineAsyncComponent,
+   markRaw,
+   nextTick,
+   onBeforeUnmount,
+@@ -691,6 +704,9 @@ import { useMobileDrawerStore } from "@/stores/mobileDrawer";
+ import { useCustomizerStore } from "@/stores/customizer";
+ import ProviderPage from "@/views/ProviderPage.vue";
+ import ProviderChatCompletionPanel from "@/components/provider/ProviderChatCompletionPanel.vue";
++const OnboardingSetup = defineAsyncComponent(
++  () => import("@/components/onboarding/OnboardingSetup.vue"),
++);
+ import { useI18n, useModuleI18n } from "@/i18n/composables";
+ import { askForConfirmation, useConfirmDialog } from "@/utils/confirmDialog";
+ import {
+@@ -729,6 +745,7 @@ const customizer = useCustomizerStore();
+ const sidebarNavigation = computed(() => customizer.chatNavigationInSidebar && !props.chatboxMode);
+ const { t } = useI18n();
+ const { tm } = useModuleI18n("features/chat");
++const { tm: welcomeTm } = useModuleI18n("features/welcome");
+ const confirmDialog = useConfirmDialog();
+ const toast = useToast();
+ const {
+@@ -773,18 +790,25 @@ const {
+ } = useMediaHandling();
+ 
+ const { isDragging, dragEvents } = useDragUpload((files) => {
+-  if (isProviderWorkspace.value) return;
++  if (isProviderWorkspace.value || isOnboardingWorkspace.value) return;
+   handleFilesSelected(files);
+ });
+ 
+-type WorkspaceView = "chat" | "providers";
++type WorkspaceView = "chat" | "providers" | "onboarding";
+ 
+ interface TokenProviderConfig extends ProviderMetadataSource {
+   id: string;
+   enable?: boolean;
+ }
+ 
+-const activeWorkspace = ref<WorkspaceView>("chat");
++const activeWorkspace = ref<WorkspaceView>(
++  getRouteSessionId() === "models"
++    ? "providers"
++    : getRouteSessionId() === "onboarding"
++      ? "onboarding"
++      : "chat",
++);
++const onboardingMountKey = ref(0);
+ const projectDialogOpen = ref(false);
+ const editingProject = ref<Project | null>(null);
+ const projectDialogError = ref("");
+@@ -893,6 +917,9 @@ const isSidebarCollapsed = computed(
+ const isProviderWorkspace = computed(
+   () => activeWorkspace.value === "providers",
+ );
++const isOnboardingWorkspace = computed(
++  () => activeWorkspace.value === "onboarding",
++);
+ 
+ const providerWorkspaceType = computed(() =>
+   route.query.type === "speech_to_text" || route.query.type === "text_to_speech"
+@@ -1029,7 +1056,7 @@ const selectedProject = computed(
+     ) || null,
+ );
+ const activeProject = computed(() => {
+-  if (isProviderWorkspace.value) return null;
++  if (isProviderWorkspace.value || isOnboardingWorkspace.value) return null;
+   if (selectedProject.value) return selectedProject.value;
+   const projectId = sessionProject.value?.project_id;
+   return (
+@@ -1039,13 +1066,19 @@ const activeProject = computed(() => {
+ const isEmptyChat = computed(
+   () =>
+     !isProviderWorkspace.value &&
++    !isOnboardingWorkspace.value &&
+     !selectedProject.value &&
+     !loadingMessages.value &&
+     !activeMessages.value.length,
+ );
+ const { state: workbench, closeTab: closeWorkbenchTab, openPage: openWorkbenchPage } = useChatWorkbench(currSessionId, toRef(chatHeader, "workbenchWidth"));
+ const workbenchVisible = computed(() =>
+-  Boolean(workbench.value?.open && !isProviderWorkspace.value && !selectedProject.value),
++  Boolean(
++    workbench.value?.open &&
++      !isProviderWorkspace.value &&
++      !isOnboardingWorkspace.value &&
++      !selectedProject.value,
++  ),
+ );
+ watch(workbenchVisible, (open) => {
+   if (open) closeSecondaryPanels();
+@@ -1053,11 +1086,13 @@ watch(workbenchVisible, (open) => {
+ watch([threadPanelOpen, refsSidebarOpen, () => chatHeader.workspaceFilesOpen], (panels) => {
+   if (panels.some(Boolean) && workbench.value) workbench.value.open = false;
+ });
+-const chatHeaderTitle = computed(
+-  () => currentSessionTitle.value || selectedProject.value?.title || "",
++const chatHeaderTitle = computed(() =>
++  isOnboardingWorkspace.value
++    ? welcomeTm("guide.title")
++    : currentSessionTitle.value || selectedProject.value?.title || "",
+ );
+ const chatHeaderSubtitle = computed(() =>
+-  currentSessionTitle.value
++  !isOnboardingWorkspace.value && currentSessionTitle.value
+     ? sessionProject.value?.title || selectedProject.value?.title || ""
+     : "",
+ );
+@@ -1282,6 +1317,10 @@ onMounted(async () => {
+     const routeSessionId = getRouteSessionId();
+     if (routeSessionId === "models") {
+       activeWorkspace.value = "providers";
++    } else if (routeSessionId === "onboarding") {
++      if (activeWorkspace.value !== "onboarding") {
++        enterOnboardingWorkspace();
++      }
+     } else if (routeSessionId) {
+       await selectSession(routeSessionId, false);
+     }
+@@ -1347,11 +1386,19 @@ watch(
+       activeWorkspace.value = "providers";
+       return;
+     }
++    if (routeSessionId === "onboarding") {
++      enterOnboardingWorkspace();
++      return;
++    }
+     if (routeSessionId && routeSessionId !== currSessionId.value) {
+       showChatWorkspace();
+       selectedProjectId.value = null;
+       await selectSession(routeSessionId, false);
+-    } else if (!routeSessionId && currSessionId.value) {
++    } else if (
++      !routeSessionId &&
++      (currSessionId.value ||
++        (route.path === basePath() && activeWorkspace.value !== "chat"))
++    ) {
+       showChatWorkspace();
+       currSessionId.value = "";
+     }
+@@ -1386,6 +1433,37 @@ function showChatWorkspace() {
+   activeWorkspace.value = "chat";
+ }
+ 
++function enterOnboardingWorkspace() {
++  closeSecondaryPanels();
++  selectedProjectId.value = null;
++  currSessionId.value = "";
++  replyTarget.value = null;
++  activeWorkspace.value = "onboarding";
++  onboardingMountKey.value += 1;
++}
++
++function handleOnboardingModelSaved(payload: {
++  providerId: string;
++  modelName: string;
++}) {
++  if (payload.providerId) {
++    setProviderSelection(payload.providerId, payload.modelName);
++  }
++  void loadTokenProviders();
++}
++
++function handleOnboardingSessionCreated() {
++  void getSessions();
++}
++
++function handleOnboardingOpenSession(sessionId?: string) {
++  if (sessionId) {
++    void selectSession(sessionId);
++  } else {
++    void startNewChat();
++  }
++}
++
+ async function openProviderWorkspace(type = "chat_completion") {
+   closeSecondaryPanels();
+   settingsOpen.value = false;
+@@ -2809,6 +2887,14 @@ async function stopCurrentSession() {
+   overflow: hidden;
+ }
+ 
++.onboarding-workspace-shell {
++  flex: 1;
++  min-height: 0;
++  display: flex;
++  flex-direction: column;
++  overflow: hidden;
++}
++
+ .provider-workspace-page {
+   height: 100%;
+   min-height: 0;
+diff --git a/dashboard/src/components/chat/ChatInput.vue b/dashboard/src/components/chat/ChatInput.vue
+index 522ad6d..a23ad90 100644
+--- a/dashboard/src/components/chat/ChatInput.vue
++++ b/dashboard/src/components/chat/ChatInput.vue
+@@ -193,7 +193,7 @@
+             spellcheck="false"
+           ></textarea>
+         </div>
+-        <div class="input-left-actions">
++        <div v-if="!minimal" class="input-left-actions">
+           <!-- Settings Menu -->
+           <StyledMenu
+             offset="8"
+@@ -295,6 +295,7 @@
+         />
+         <div class="input-right-actions">
+           <input
++            v-if="!minimal"
+             type="file"
+             ref="imageInputRef"
+             @change="handleFileSelect"
+@@ -304,6 +305,7 @@
+           <!-- Provider/Model Selector Menu -->
+           <ProviderModelMenu
+             v-if="
++              !minimal &&
+               !recordingMode &&
+               props.showProviderSelector &&
+               providerSelectorAvailable
+@@ -339,7 +341,7 @@
+             <span>{{ props.tokenUsage?.tooltip }}</span>
+           </v-tooltip>
+           <v-btn
+-            v-if="recordingMode !== 'transcribe'"
++            v-if="!minimal && recordingMode !== 'transcribe'"
+             @click="
+               recordingMode === 'audio'
+                 ? emit('cancelRecording')
+@@ -491,6 +493,7 @@ interface Props {
+   activeUploads?: ActiveUploadView[];
+   disabled: boolean;
+   showSettings?: boolean;
++  minimal?: boolean;
+   isRecording: boolean;
+   recordingMode?: "transcribe" | "audio" | null;
+   voiceBusy?: boolean;
+@@ -517,6 +520,7 @@ const props = withDefaults(defineProps<Props>(), {
+   sendShortcut: "shift_enter",
+   showProviderSelector: true,
+   showSettings: false,
++  minimal: false,
+   tokenUsage: null,
+   recordingMode: null,
+   voiceBusy: false,
+@@ -841,7 +845,7 @@ function handleKeyDown(e: KeyboardEvent) {
+   const isEnter = e.key === "Enter";
+   if (!isEnter) {
+     // Ctrl+B 录音
+-    if (e.ctrlKey && e.keyCode === 66) {
++    if (!props.minimal && e.ctrlKey && e.keyCode === 66) {
+       e.preventDefault();
+       if (ctrlKeyDown.value) return;
+ 
+@@ -989,6 +993,7 @@ function handleKeyUp(e: KeyboardEvent) {
+ }
+ 
+ function handlePaste(e: ClipboardEvent) {
++  if (props.minimal) return;
+   const pastedText = e.clipboardData?.getData("text/plain") || "";
+   if (pastedText.length > longPasteThreshold) {
+     e.preventDefault();
+@@ -1031,7 +1036,7 @@ function handleConfigChange(payload: {
+ }
+ 
+ function getCurrentSelection() {
+-  if (!props.showProviderSelector || !providerSelectorAvailable.value) {
++  if (props.minimal || !props.showProviderSelector || !providerSelectorAvailable.value) {
+     return null;
+   }
+   return providerModelMenuRef.value?.getCurrentSelection();
+diff --git a/dashboard/src/components/chat/ChatToolbarContext.vue b/dashboard/src/components/chat/ChatToolbarContext.vue
+index 48ecfe6..72bfd49 100644
+--- a/dashboard/src/components/chat/ChatToolbarContext.vue
++++ b/dashboard/src/components/chat/ChatToolbarContext.vue
+@@ -4,6 +4,7 @@ import { useRoute, useRouter } from "vue-router";
+ import { ChevronDown } from "@lucide/vue";
+ import StyledMenu from "@/components/shared/StyledMenu.vue";
+ import { useModuleI18n } from "@/i18n/composables";
++import ChatUILogo from "@/components/chat/ChatUILogo.vue";
+ import ProviderModelMenu from "@/components/chat/ProviderModelMenu.vue";
+ import { useChatHeaderStore } from "@/stores/chatHeader";
+ 
+@@ -12,6 +13,7 @@ const router = useRouter();
+ const { tm } = useModuleI18n("features/provider");
+ const { tm: tmChat } = useModuleI18n("features/chat");
+ const isProviderWorkspace = computed(() => route.params.conversationId === "models");
++const isOnboardingWorkspace = computed(() => route.params.conversationId === "onboarding");
+ const providerTypes = computed(() => [
+   { value: "chat_completion", label: tm("providers.tabs.chatCompletion") },
+   { value: "speech_to_text", label: tm("providers.tabs.speechToText") },
+@@ -99,8 +101,18 @@ function onTitleMousemove(event: MouseEvent) {
+ </script>
+ 
+ <template>
+-  <div class="chat-toolbar-context">
+-    <StyledMenu v-if="isProviderWorkspace" location="bottom start" :offset="8">
++  <div
++    class="chat-toolbar-context"
++    :class="{ 'chat-toolbar-context--onboarding': isOnboardingWorkspace }"
++  >
++    <div v-if="isOnboardingWorkspace" class="chat-onboarding-brand Outfit">
++      <ChatUILogo class="chat-onboarding-brand-logo" />
++      <span class="chat-onboarding-brand-copy">
++        <span class="chat-onboarding-brand-name">AstrBot</span>
++        <span class="chat-onboarding-brand-mode">ChatUI</span>
++      </span>
++    </div>
++    <StyledMenu v-else-if="isProviderWorkspace" location="bottom start" :offset="8">
+       <template #activator="{ props }">
+         <button v-bind="props" type="button" class="provider-type-trigger">
+           {{ selectedType.label }}
+@@ -148,6 +160,41 @@ function onTitleMousemove(event: MouseEvent) {
+ </template>
+ 
+ <style scoped>
++.chat-onboarding-brand {
++  min-width: 0;
++  display: inline-flex;
++  align-items: center;
++  gap: 6px;
++  color: rgb(var(--v-theme-on-surface));
++  line-height: 1.05;
++  user-select: none;
++}
++
++.chat-onboarding-brand-logo {
++  width: 22px;
++  height: 22px;
++  flex: 0 0 22px;
++  display: block;
++}
++
++.chat-onboarding-brand-copy {
++  min-width: 0;
++  display: inline-flex;
++  align-items: baseline;
++  gap: 5px;
++}
++
++.chat-onboarding-brand-name {
++  font-size: 18px;
++  font-weight: 800;
++}
++
++.chat-onboarding-brand-mode {
++  color: rgba(var(--v-theme-on-surface), 0.62);
++  font-size: 18px;
++  font-weight: 500;
++}
++
+ .provider-type-trigger {
+   display: inline-flex;
+   align-items: center;
+@@ -225,6 +272,44 @@ function onTitleMousemove(event: MouseEvent) {
+   outline: none;
+ }
+ 
++@media (max-width: 959.98px) {
++  .chat-toolbar-context--onboarding {
++    flex-direction: row;
++    align-items: center;
++    gap: 10px;
++  }
++
++  .chat-toolbar-context--onboarding .chat-onboarding-brand {
++    flex-shrink: 0;
++    gap: 6px;
++  }
++
++  .chat-toolbar-context--onboarding .chat-onboarding-brand-logo {
++    width: 19px;
++    height: 19px;
++    flex: 0 0 19px;
++  }
++
++  .chat-toolbar-context--onboarding .chat-onboarding-brand-name,
++  .chat-toolbar-context--onboarding .chat-onboarding-brand-mode {
++    font-size: 15px;
++  }
++
++  .chat-toolbar-context--onboarding .chat-toolbar-context-title {
++    max-width: 44vw;
++    padding-left: 10px;
++    border-left: 1px solid rgba(var(--v-theme-on-surface), 0.16);
++    font-size: 0.8125rem;
++    line-height: 1.2;
++  }
++}
++
++@media (max-width: 599.98px) {
++  .chat-toolbar-context--onboarding .chat-onboarding-brand-mode {
++    display: none;
++  }
++}
++
+ @media (min-width: 960px) {
+   .chat-toolbar-context {
+     max-width: min(
+diff --git a/dashboard/src/components/onboarding/OnboardingModel.vue b/dashboard/src/components/onboarding/OnboardingModel.vue
+new file mode 100644
+index 0000000..fb1193a
+--- /dev/null
++++ b/dashboard/src/components/onboarding/OnboardingModel.vue
+@@ -0,0 +1,572 @@
++<template>
++  <div class="onboarding-model">
++    <div
++      v-if="error"
++      class="model-status-banner model-status-banner--error mb-4"
++      role="alert"
++    >
++      <v-icon icon="mdi-alert-circle-outline" size="18" class="model-status-banner__icon" />
++      <span class="model-status-banner__text">{{ error }}</span>
++    </div>
++
++    <div
++      v-if="testStatus !== 'idle' && testMessage"
++      class="model-status-banner mb-4"
++      :class="`model-status-banner--${testStatus}`"
++      role="status"
++    >
++      <v-icon
++        :icon="testStatus === 'success' ? 'mdi-check-circle-outline' : 'mdi-alert-circle-outline'"
++        size="18"
++        class="model-status-banner__icon"
++      />
++      <span class="model-status-banner__text">{{ testMessage }}</span>
++    </div>
++
++    <v-progress-linear v-if="loadingSources || loadingDefault" indeterminate color="primary" class="mb-3" rounded />
++
++    <v-autocomplete
++      v-model="choice"
++      :items="choices"
++      :label="t('guide.provider')"
++      variant="outlined"
++      density="compact"
++      :disabled="disabled || loadingModels || testing"
++      hide-details
++      auto-select-first
++      class="model-field"
++      @update:model-value="choose"
++    >
++      <template #prepend-inner>
++        <img
++          v-if="selectedProviderSource"
++          :src="resolveSourceIcon(selectedProviderSource)"
++          width="20"
++          height="20"
++          alt=""
++          class="model-select-icon"
++          :class="{ 'provider-icon--monochrome': isMonochromeSourceIcon(selectedProviderSource) }"
++        />
++      </template>
++      <template #item="{ props: itemProps, item }">
++        <v-list-item v-bind="itemProps">
++          <template #prepend>
++            <div class="model-option-avatar">
++              <img
++                v-if="item.raw.icon"
++                :src="item.raw.icon"
++                width="20"
++                height="20"
++                alt=""
++                :class="{ 'provider-icon--monochrome': item.raw.isMonochrome }"
++              />
++              <v-icon v-else icon="mdi-creation-outline" size="16" />
++            </div>
++          </template>
++        </v-list-item>
++      </template>
++    </v-autocomplete>
++
++    <div v-if="!selectedProviderSource" class="model-choices">
++      <button
++        v-for="source in availableSourceTypes.filter(s => !s.isSponsor).slice(0, 6)"
++        :key="source.value"
++        type="button"
++        :disabled="disabled"
++        @click="choice = `template:${source.value}`; choose(choice)"
++      >
++        <span class="model-choice-avatar">
++          <img
++            v-if="source.icon"
++            :src="source.icon"
++            width="22"
++            height="22"
++            alt=""
++            :class="{ 'provider-icon--monochrome': source.isMonochrome }"
++          />
++          <v-icon v-else icon="mdi-creation-outline" size="18" />
++        </span>
++        <span class="model-choice-label">{{ source.label }}</span>
++        <v-icon icon="mdi-chevron-right" size="18" class="model-choice-chevron" />
++      </button>
++    </div>
++
++    <v-btn v-if="!loadingSources && !choices.length" variant="text" class="mt-2" @click="loadConfig">
++      {{ t('guide.retry') }}
++    </v-btn>
++
++    <fieldset v-if="editableProviderSource" :disabled="disabled || loadingModels || testing" class="model-fields">
++      <v-text-field
++        v-if="'key' in editableProviderSource"
++        :model-value="Array.isArray(editableProviderSource.key) ? editableProviderSource.key[0] : editableProviderSource.key"
++        @update:model-value="editableProviderSource.key = Array.isArray(editableProviderSource.key) ? [$event, ...editableProviderSource.key.slice(1)] : $event; clearTestFeedback()"
++        label="API Key"
++        :type="showKey ? 'text' : 'password'"
++        autocomplete="off"
++        variant="outlined"
++        density="compact"
++        hide-details
++        class="model-field"
++      >
++        <template #append-inner>
++          <v-btn
++            :icon="showKey ? 'mdi-eye-off-outline' : 'mdi-eye-outline'"
++            size="x-small"
++            variant="text"
++            :aria-label="t('guide.toggleKey')"
++            :title="t('guide.toggleKey')"
++            @click="showKey = !showKey"
++          />
++        </template>
++      </v-text-field>
++
++      <v-text-field
++        v-if="'api_base' in editableProviderSource"
++        v-model="editableProviderSource.api_base"
++        label="API Base URL"
++        variant="outlined"
++        density="compact"
++        hide-details
++        class="model-field"
++        @update:model-value="clearTestFeedback"
++      />
++
++      <div class="model-picker">
++        <v-combobox
++          v-model="model"
++          :items="modelOptions"
++          :label="t('guide.model')"
++          variant="outlined"
++          density="compact"
++          :return-object="false"
++          hide-details
++          class="model-field"
++          @update:model-value="clearTestFeedback"
++        />
++        <v-btn
++          variant="tonal"
++          color="primary"
++          size="default"
++          class="model-fetch-btn"
++          :loading="loadingModels"
++          :disabled="disabled || testing"
++          prepend-icon="mdi-refresh"
++          @click="fetchAvailableModels"
++        >
++          {{ t('guide.fetchModels') }}
++        </v-btn>
++      </div>
++
++      <details
++        v-if="advancedSourceConfig && Object.keys(advancedSourceConfig).length"
++        class="model-advanced config-form"
++      >
++        <summary class="model-advanced__summary">
++          <span>{{ tm('providerSources.advancedConfig') }}</span>
++          <v-icon class="model-advanced__chevron" size="20">mdi-chevron-right</v-icon>
++        </summary>
++        <div class="model-advanced__content">
++          <AstrBotConfig
++            :iterable="advancedSourceConfig"
++            :metadata="providerSourceSchema"
++            metadata-key="provider"
++            :is-editing="true"
++          />
++        </div>
++      </details>
++    </fieldset>
++  </div>
++</template>
++
++<script setup lang="ts">
++import { computed, ref, watch } from 'vue';
++import { configProfileApi, providerApi } from '@/api/v1';
++import { useModuleI18n } from '@/i18n/composables';
++import { useProviderSources } from '@/composables/useProviderSources';
++import AstrBotConfig from '@/components/shared/AstrBotConfig.vue';
++
++export interface SavedModelResult {
++  providerId: string;
++  modelName: string;
++}
++
++defineProps<{ disabled?: boolean }>();
++const emit = defineEmits<{ 'update:busy': [value: boolean] }>();
++const { tm } = useModuleI18n('features/provider');
++const { tm: t } = useModuleI18n('features/welcome');
++const error = ref('');
++const choice = ref('');
++const model = ref('');
++const showKey = ref(false);
++const loadingDefault = ref(false);
++const testing = ref(false);
++const testStatus = ref<'idle' | 'success' | 'error'>('idle');
++const testMessage = ref('');
++const {
++  availableSourceTypes, displayedProviderSources, selectedProviderSource, editableProviderSource,
++  availableModels, loadingSources, loadingModels, isSourceModified, sourceProviders, providers,
++  advancedSourceConfig, providerSourceSchema, resolveSourceIcon, isMonochromeSourceIcon, getSourceDisplayName,
++  addProviderSource, selectProviderSource, saveProviderSource, fetchAvailableModels,
++  buildModelProviderConfig, loadConfig,
++} = useProviderSources({ defaultTab: 'chat_completion', tm: (key, params) => tm(key, params as Record<string, string | number>),
++  showMessage: (message, color) => { error.value = color === 'error' ? message : ''; } });
++
++const choices = computed(() => [
++  ...displayedProviderSources.value.filter(s => !s.isPlaceholder && s.enable !== false)
++    .map(s => ({
++      title: getSourceDisplayName(s),
++      value: `source:${s.id}`,
++      icon: resolveSourceIcon?.(s),
++      isMonochrome: isMonochromeSourceIcon?.(s),
++    })),
++  ...availableSourceTypes.value.map(s => ({
++    title: s.label,
++    value: `template:${s.value}`,
++    icon: s.icon,
++    isMonochrome: s.isMonochrome,
++  })),
++]);
++const modelOptions = computed(() => [...new Set([
++  ...sourceProviders.value.map(p => p.model), ...availableModels.value.map(m => m.name),
++])]);
++const ready = computed(() => !!selectedProviderSource.value && !!String(model.value || '').trim() && !loadingSources.value && !loadingDefault.value && !loadingModels.value && !testing.value);
++watch([loadingModels, testing], ([modelsLoading, isTesting]) => emit('update:busy', modelsLoading || isTesting));
++
++watch(loadingSources, async (loading, _, onCleanup) => {
++  if (loading || choice.value) return;
++  let active = true;
++  onCleanup(() => { active = false; loadingDefault.value = false; });
++  const existing = providers.value.filter(provider => provider.enable !== false && provider.id && provider.model &&
++    displayedProviderSources.value.some(source => !source.isPlaceholder && source.enable !== false && source.id === provider.provider_source_id));
++  if (!existing.length) return;
++  loadingDefault.value = true;
++  try {
++    const response = await configProfileApi.get('default');
++    if (response.data.status !== 'ok') throw new Error(response.data.message || t('onboard.providerLoadFailed'));
++    if (!active || choice.value) return;
++    const config = response.data.data?.config as Record<string, any> | undefined;
++    const defaultId = config?.agent_runner?.config?.model?.provider_id;
++    const provider = defaultId ? existing.find(item => item.id === defaultId) : existing[0];
++    if (!provider) return;
++    choice.value = `source:${provider.provider_source_id}`;
++    choose(choice.value);
++    model.value = provider.model;
++  } catch (cause: any) {
++    if (active && !choice.value) error.value = cause?.response?.data?.message || cause?.message || t('onboard.providerLoadFailed');
++  } finally {
++    if (active) loadingDefault.value = false;
++  }
++}, { immediate: true });
++
++function clearTestFeedback() {
++  testStatus.value = 'idle';
++  testMessage.value = '';
++}
++
++function choose(value: string | null) {
++  if (!value) return;
++  error.value = '';
++  clearTestFeedback();
++  if (value.startsWith('source:')) {
++    selectProviderSource(displayedProviderSources.value.find(s => s.id === value.slice(7)));
++  } else {
++    addProviderSource(value.slice(9));
++  }
++  model.value = sourceProviders.value.find(p => p.enable !== false)?.model || '';
++}
++
++async function save(assignDefault = false): Promise<SavedModelResult | undefined> {
++  if (!selectedProviderSource.value || !String(model.value || '').trim() || loadingSources.value || loadingDefault.value || loadingModels.value) return;
++  error.value = '';
++  try {
++    if (isSourceModified.value && !await saveProviderSource()) return;
++    const name = String(model.value).trim();
++    const existing = sourceProviders.value.find(p => p.model === name);
++    let savedId = existing?.enable !== false ? existing?.id : undefined;
++    if (!savedId) {
++      const config = buildModelProviderConfig(name);
++      if (!config) return;
++      const result = existing
++        ? await providerApi.update(existing.id, { ...existing, enable: true })
++        : await providerApi.createInSource(String(config.provider_source_id), config);
++      if (result.data.status !== 'ok') throw new Error(result.data.message || tm('providerSources.saveError'));
++      await loadConfig();
++      savedId = existing?.id || config.id;
++    }
++
++    const sourceTypes = new Map(displayedProviderSources.value.map(source => [source.id, source.provider_type]));
++    const provider = providers.value.find((p) => {
++      const type =
++        p.provider_type ||
++        sourceTypes.get(p.provider_source_id) ||
++        (String(p.type || '').includes('chat_completion') ? 'chat_completion' : '');
++      return p.id && (!savedId || p.id === savedId) && p.enable !== false && type === 'chat_completion';
++    });
++    if (!provider) throw new Error(t('guide.modelPending'));
++
++    let providerId = String(savedId || provider.id);
++    if (assignDefault) {
++      const profile = await configProfileApi.get('default');
++      if (profile.data.status !== 'ok') {
++        throw new Error(profile.data.message || t('onboard.providerLoadFailed'));
++      }
++      const config = profile.data.data?.config as Record<string, any> | undefined;
++      const defaultModel = config?.agent_runner?.config?.model;
++      if (config?.agent_runner?.runner_type === 'local' && defaultModel && !defaultModel.provider_id) {
++        defaultModel.provider_id = provider.id;
++        const result = await configProfileApi.update('default', config);
++        if (result.data.status !== 'ok') {
++          throw new Error(result.data.message || t('onboard.providerUpdateFailed'));
++        }
++      }
++      providerId = String(savedId || defaultModel?.provider_id || provider.id);
++    }
++
++    return { providerId, modelName: String(provider.model || name) };
++  } catch (cause: any) {
++    error.value = cause?.response?.data?.message || cause?.message || tm('providerSources.saveError');
++  }
++}
++
++async function test(): Promise<boolean> {
++  if (!ready.value || testing.value) return false;
++  testing.value = true;
++  error.value = '';
++  clearTestFeedback();
++  try {
++    const saved = await save(false);
++    if (!saved?.providerId) return false;
++    const response = await providerApi.test(saved.providerId);
++    if (response.data.status === 'ok' && response.data.data?.status === 'available') {
++      testStatus.value = 'success';
++      testMessage.value = t('guide.testSuccess');
++      return true;
++    }
++    testStatus.value = 'error';
++    testMessage.value = response.data.data?.error || response.data.message || t('guide.testFailed');
++    return false;
++  } catch (cause: any) {
++    testStatus.value = 'error';
++    testMessage.value = cause?.response?.data?.message || cause?.message || t('guide.testFailed');
++    return false;
++  } finally {
++    testing.value = false;
++  }
++}
++
++defineExpose({ save, test, ready, model, testing, testStatus, testMessage });
++</script>
++
++<style scoped>
++.onboarding-model :deep(.v-field) {
++  border-radius: var(--astrbot-radius-control);
++  background: rgba(var(--v-theme-on-surface), 0.025);
++  --v-field-border-opacity: 0.2;
++}
++
++.model-status-banner {
++  --banner-accent: var(--v-theme-error);
++  display: flex;
++  align-items: flex-start;
++  gap: 10px;
++  padding: 12px 14px;
++  border: 1px solid rgba(var(--banner-accent), 0.2);
++  border-radius: var(--astrbot-radius-control);
++  background: rgba(var(--banner-accent), 0.06);
++  color: rgb(var(--v-theme-on-surface));
++  font-size: 13px;
++  line-height: 1.55;
++  overflow-wrap: anywhere;
++}
++
++.model-status-banner--success {
++  --banner-accent: var(--v-theme-success);
++}
++
++.model-status-banner__icon {
++  flex-shrink: 0;
++  margin-top: 1px;
++  color: rgb(var(--banner-accent));
++}
++
++.model-status-banner__text {
++  min-width: 0;
++  flex: 1;
++}
++
++.model-select-icon {
++  object-fit: contain;
++  margin-right: 4px;
++}
++
++.model-option-avatar {
++  display: grid;
++  place-items: center;
++  width: 28px;
++  height: 28px;
++  margin-right: 10px;
++  border-radius: 8px;
++  background: rgba(var(--v-theme-on-surface), 0.05);
++}
++
++.model-choices {
++  display: grid;
++  grid-template-columns: repeat(2, minmax(0, 1fr));
++  gap: 10px;
++  margin-top: 14px;
++}
++
++.model-choices button {
++  display: flex;
++  align-items: center;
++  gap: 12px;
++  min-width: 0;
++  min-height: 54px;
++  padding: 10px 14px;
++  text-align: left;
++  border: 1px solid rgba(var(--v-theme-on-surface), 0.09);
++  border-radius: var(--astrbot-radius-control);
++  background: rgba(var(--v-theme-on-surface), 0.02);
++  transition: background-color 0.16s ease, border-color 0.16s ease;
++}
++
++.model-choices button:hover,
++.model-choices button:focus-visible {
++  border-color: rgba(var(--v-theme-primary), 0.4);
++  background: rgba(var(--v-theme-primary), 0.06);
++}
++
++.model-choice-avatar {
++  display: grid;
++  place-items: center;
++  flex-shrink: 0;
++  width: 34px;
++  height: 34px;
++  border-radius: 10px;
++  background: rgba(var(--v-theme-on-surface), 0.05);
++}
++
++.model-choice-avatar img {
++  object-fit: contain;
++}
++
++.model-choice-label {
++  flex: 1;
++  min-width: 0;
++  overflow-wrap: anywhere;
++  font-size: 14px;
++  font-weight: 500;
++}
++
++.model-choice-chevron {
++  color: rgba(var(--v-theme-on-surface), 0.42);
++}
++
++.model-fields {
++  border: 0;
++  padding: 16px 0 0;
++  margin: 0;
++  min-width: 0;
++  display: grid;
++  gap: 14px;
++}
++
++.model-picker {
++  display: flex;
++  gap: 10px;
++  align-items: center;
++  min-width: 0;
++}
++
++.model-picker > :first-child {
++  min-width: 0;
++}
++
++.model-fetch-btn {
++  flex-shrink: 0;
++  height: 40px;
++  text-transform: none;
++  border-radius: var(--astrbot-radius-control);
++}
++
++.model-advanced {
++  border-top: 1px solid rgba(var(--v-theme-borderLight), 0.36);
++  padding-top: 12px;
++}
++
++.model-advanced__summary {
++  display: flex;
++  align-items: center;
++  gap: 6px;
++  padding: 4px 2px;
++  cursor: pointer;
++  list-style: none;
++  font-size: 13px;
++  font-weight: 600;
++  color: rgba(var(--v-theme-on-surface), 0.72);
++  user-select: none;
++}
++
++.model-advanced__summary::-webkit-details-marker {
++  display: none;
++}
++
++.model-advanced__summary:hover {
++  color: rgb(var(--v-theme-on-surface));
++}
++
++.model-advanced__chevron {
++  margin-left: auto;
++  color: rgba(var(--v-theme-on-surface), 0.45);
++  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
++}
++
++.model-advanced[open] .model-advanced__chevron {
++  transform: rotate(90deg);
++}
++
++.model-advanced__content {
++  box-sizing: border-box;
++  margin-top: 6px;
++}
++
++.model-advanced :deep(.config-row) {
++  padding: 10px 0;
++  row-gap: 8px;
++}
++
++.model-advanced :deep(.property-info),
++.model-advanced :deep(.config-input) {
++  flex: 0 0 100%;
++  max-width: 100%;
++  padding: 0;
++}
++
++.model-advanced :deep(.property-info .v-list-item) {
++  padding-inline: 0;
++}
++
++.model-advanced :deep(.config-input > :not(.config-field--full-width)) {
++  max-width: none;
++}
++
++.model-advanced :deep(.config-divider) {
++  margin-inline: 0;
++}
++
++@media (max-width: 600px) {
++  .model-choices {
++    grid-template-columns: 1fr;
++  }
++
++  .model-picker {
++    flex-wrap: wrap;
++  }
++
++  .model-picker > :first-child {
++    flex-basis: 100%;
++  }
++}
++</style>
++
++<style scoped src="@/styles/config-form.css"></style>
+diff --git a/dashboard/src/components/onboarding/OnboardingPlatform.vue b/dashboard/src/components/onboarding/OnboardingPlatform.vue
+new file mode 100644
+index 0000000..5351c31
+--- /dev/null
++++ b/dashboard/src/components/onboarding/OnboardingPlatform.vue
+@@ -0,0 +1,224 @@
++<template>
++  <div class="onboarding-platform">
++    <v-alert
++      v-if="loadError"
++      type="error"
++      variant="tonal"
++      class="mb-4"
++      role="alert"
++    >
++      {{ loadError }}
++    </v-alert>
++    <v-alert
++      v-if="platformError"
++      type="error"
++      variant="tonal"
++      class="mb-4"
++      role="alert"
++    >
++      {{ platformError }}
++    </v-alert>
++    <v-progress-linear
++      v-if="loading"
++      indeterminate
++      color="primary"
++      class="mb-4"
++    />
++    <template v-else-if="!loadError">
++      <v-select
++        v-if="configuredPlatforms.length"
++        :model-value="selectedPlatformId"
++        :items="platformChoices"
++        :label="tm('guide.adapter')"
++        variant="outlined"
++        density="compact"
++        hide-details
++        class="mb-4"
++        :disabled="disabled || saving"
++        @update:model-value="selectPlatform"
++      />
++      <div v-if="platformDraft" :inert="disabled || saving">
++        <AddNewPlatform
++          :key="selectedPlatformId"
++          ref="formRef"
++          embedded
++          :show="true"
++          updating-mode
++          :updating-platform-config="platformDraft"
++          :metadata="existingPlatformMetadata"
++          :config_data="platformConfig"
++          @show-toast="platformError = $event.type === 'error' ? $event.message : ''"
++        />
++      </div>
++      <AddNewPlatform
++        v-else
++        ref="formRef"
++        embedded
++        :show="true"
++        :metadata="platformMetadata"
++        :config_data="platformConfig"
++        @refresh-config="loadPlatforms"
++        @update:busy="emit('update:busy', $event)"
++        @show-toast="platformError = $event.type === 'error' ? $event.message : ''"
++      />
++    </template>
++    <v-btn v-else variant="text" @click="loadPlatforms()">
++      {{ tm('guide.retry') }}
++    </v-btn>
++  </div>
++</template>
++
++<script setup lang="ts">
++import { computed, onMounted, ref, watch } from 'vue';
++import { botApi, systemConfigApi } from '@/api/v1';
++import { useModuleI18n } from '@/i18n/composables';
++import AddNewPlatform from '@/components/platform/AddNewPlatform.vue';
++
++const props = defineProps<{ disabled?: boolean }>();
++const emit = defineEmits<{
++  saved: [platformId: string];
++  'update:busy': [value: boolean];
++  'update:loading': [value: boolean];
++}>();
++
++const { tm } = useModuleI18n('features/welcome');
++const formRef = ref<InstanceType<typeof AddNewPlatform>>();
++const loading = ref(false);
++const saving = ref(false);
++const loadError = ref('');
++const platformError = ref('');
++const selectedPlatformId = ref('');
++const platformDraft = ref<Record<string, any> | null>(null);
++const platformMetadata = ref<Record<string, any>>({});
++const platformConfig = ref<Record<string, any>>({});
++
++const configuredPlatforms = computed(() =>
++  Array.isArray(platformConfig.value.platform)
++    ? (platformConfig.value.platform.filter(
++        (platform: any) => typeof platform?.id === 'string' && platform.id,
++      ) as Record<string, any>[])
++    : [],
++);
++
++const platformChoices = computed(() => [
++  ...configuredPlatforms.value.map((platform) => ({
++    title: `${platform.id} (${platform.type || ''})`,
++    value: platform.id,
++  })),
++  { title: tm('guide.newAdapter'), value: '' },
++]);
++
++const existingPlatformMetadata = computed(() => {
++  const metadata = platformMetadata.value.platform_group?.metadata || {};
++  const platform = metadata.platform || {};
++  return {
++    ...platformMetadata.value,
++    platform_group: {
++      ...platformMetadata.value.platform_group,
++      metadata: {
++        ...metadata,
++        platform: {
++          ...platform,
++          items: {
++            ...platform.items,
++            id: { ...platform.items?.id, invisible: true },
++          },
++        },
++      },
++    },
++  };
++});
++
++const platformReady = computed(
++  () => Boolean(selectedPlatformId.value) && platformDraft.value?.id === selectedPlatformId.value,
++);
++
++const canSave = computed(
++  () =>
++    !loading.value &&
++    !loadError.value &&
++    (platformDraft.value
++      ? platformReady.value && Boolean(formRef.value?.initialPlatformRoutes)
++      : Boolean(formRef.value?.canSave)),
++);
++
++watch(loading, (value) => emit('update:loading', value), { immediate: true });
++watch(saving, (value) => emit('update:busy', value));
++
++function selectPlatform(id: string) {
++  selectedPlatformId.value = id;
++  platformError.value = '';
++  const platform = configuredPlatforms.value.find((item) => item.id === id);
++  platformDraft.value = platform ? JSON.parse(JSON.stringify(platform)) : null;
++}
++
++async function loadPlatforms(savedId?: string) {
++  emit('update:busy', false);
++  platformError.value = '';
++  loading.value = true;
++  platformDraft.value = null;
++  loadError.value = '';
++  try {
++    const result = await systemConfigApi.runtime();
++    if (result.data.status !== 'ok') {
++      throw new Error(result.data.message || tm('onboard.platformLoadFailed'));
++    }
++    platformConfig.value = result.data.data?.config || {};
++    platformMetadata.value = result.data.data?.metadata || {};
++    selectPlatform(
++      configuredPlatforms.value.find((platform) => platform.id === savedId)?.id ||
++        configuredPlatforms.value.find((platform) => platform.enable !== false)?.id ||
++        configuredPlatforms.value[0]?.id ||
++        '',
++    );
++    if (savedId && configuredPlatforms.value.some((platform) => platform.id === savedId)) {
++      emit('saved', savedId);
++    }
++  } catch (error: any) {
++    loadError.value =
++      error?.response?.data?.message || error?.message || tm('onboard.platformLoadFailed');
++  } finally {
++    loading.value = false;
++  }
++}
++
++async function save() {
++  if (props.disabled || loading.value || saving.value) return;
++  if (!platformDraft.value) {
++    await formRef.value?.newPlatform();
++    return;
++  }
++  if (!platformReady.value || !formRef.value?.initialPlatformRoutes) return;
++  const original = configuredPlatforms.value.find((item) => item.id === selectedPlatformId.value);
++  const adapterChanged = JSON.stringify(original) !== JSON.stringify(platformDraft.value);
++  const routesChanged = formRef.value.routesChanged;
++  if (!adapterChanged && !routesChanged) {
++    emit('saved', selectedPlatformId.value);
++    return;
++  }
++  saving.value = true;
++  platformError.value = '';
++  try {
++    const draftCopy = JSON.parse(JSON.stringify(platformDraft.value));
++    if (adapterChanged) {
++      const result = await botApi.update(selectedPlatformId.value, draftCopy);
++      if (result.data.status !== 'ok') {
++        throw new Error(result.data.message || tm('guide.adapterSaveFailed'));
++      }
++    }
++    if (routesChanged) await formRef.value.saveRoutesInternal();
++    await loadPlatforms(draftCopy.id);
++  } catch (error: any) {
++    platformError.value =
++      error?.response?.data?.message || error?.message || tm('guide.adapterSaveFailed');
++  } finally {
++    saving.value = false;
++  }
++}
++
++onMounted(() => {
++  void loadPlatforms();
++});
++
++defineExpose({ save, canSave, loading });
++</script>
+diff --git a/dashboard/src/components/onboarding/OnboardingSetup.vue b/dashboard/src/components/onboarding/OnboardingSetup.vue
+new file mode 100644
+index 0000000..26e5e64
+--- /dev/null
++++ b/dashboard/src/components/onboarding/OnboardingSetup.vue
+@@ -0,0 +1,1380 @@
++<template>
++  <section class="onboarding-chat conversation-stack">
++    <div v-if="!ready" class="onboarding-loading">
++      <v-progress-circular indeterminate size="32" width="3" color="primary" />
++    </div>
++
++    <template v-else>
++      <section
++        ref="scrollContainer"
++        class="messages-panel onboarding-stream"
++        tabindex="0"
++        @scroll.passive="handleStreamScroll"
++      >
++        <div ref="streamFeed" class="messages-list-shell stream-feed">
++          <template v-for="entry in timeline" :key="entry.id">
++            <!-- Real LLM chat segment rendered with native ChatMessageList -->
++            <div v-if="entry.kind === 'chat'" class="stream-chat-segment">
++              <ChatMessageList
++                :messages="entry.records"
++                :is-dark="isDark"
++                :is-message-streaming="isChatRecordStreaming"
++                @button-click="handleButtonClick"
++                @configure-models="reopenWidget('model')"
++              />
++            </div>
++
++            <!-- Guide User turn -->
++            <div
++              v-else-if="entry.role === 'user' && entry.revealed !== false"
++              class="message-row from-user"
++            >
++              <div class="message-stack">
++                <div class="message-bubble user">
++                  <div class="plain-content">{{ resolveDisplayedText(entry) }}</div>
++                </div>
++              </div>
++            </div>
++
++            <!-- Guide Assistant turn + optional interactive Widget -->
++            <div
++              v-else-if="entry.role === 'assistant' && entry.revealed !== false"
++              class="message-row from-bot"
++            >
++              <v-avatar class="bot-avatar" :size="32">
++                <span class="bot-avatar-symbol" aria-hidden="true">✦</span>
++              </v-avatar>
++
++              <div class="message-stack">
++                <div v-if="resolveEntryText(entry)" class="message-bubble bot">
++                  <p class="agent-copy">{{ resolveDisplayedText(entry) }}</p>
++                </div>
++
++                <!-- Inline Widget: Usage Notice -->
++                <OnboardingWidgetCard
++                  v-if="entry.widget === 'notice' && entry.typingDone !== false"
++                  :status="entry.widgetStatus"
++                  icon="mdi-shield-check-outline"
++                  :title="tm('guide.notice')"
++                  :badge-text="tm('guide.statusConfirm')"
++                  body-variant="notice"
++                  :summary="tm('guide.summaryNoticeDone')"
++                  :action-label="tm(entry.expanded ? 'guide.collapse' : 'guide.view')"
++                  @action="toggleNoticeExpanded(entry)"
++                >
++                  <ReadmeDialog embedded :show="true" mode="first-notice" />
++                  <template #footer>
++                    <v-btn variant="text" :disabled="busy" @click="close">
++                      {{ tm('guide.skipAll') }}
++                    </v-btn>
++                    <v-btn
++                      variant="tonal"
++                      color="primary"
++                      append-icon="mdi-arrow-right"
++                      :disabled="busy"
++                      @click="confirmNotice"
++                    >
++                      {{ tm('guide.confirmContinue') }}
++                    </v-btn>
++                  </template>
++                  <template #after-receipt>
++                    <div
++                      class="notice-expand-grid"
++                      :class="{ 'notice-expand-grid--open': entry.expanded }"
++                    >
++                      <div class="notice-expand-grid__inner">
++                        <div
++                          v-if="entry.expandedMounted"
++                          class="widget-card__body widget-card__body--notice widget-card__body--reopened"
++                        >
++                          <ReadmeDialog embedded :show="true" mode="first-notice" />
++                        </div>
++                      </div>
++                    </div>
++                  </template>
++                </OnboardingWidgetCard>
++
++                <!-- Inline Widget: AI Model Configuration -->
++                <OnboardingWidgetCard
++                  v-else-if="entry.widget === 'model' && entry.typingDone !== false"
++                  :status="entry.widgetStatus"
++                  icon="mdi-creation-outline"
++                  :title="tm('guide.modelTitle')"
++                  :badge-text="tm('guide.statusPending')"
++                  footer-layout="split"
++                  :summary="resolveSummaryText(entry)"
++                  :action-label="tm(entry.widgetStatus === 'done' ? 'guide.edit' : 'guide.configure')"
++                  :action-disabled="busy || platformLoading || isChatRunning"
++                  @action="reopenWidget('model')"
++                >
++                  <OnboardingModel
++                    :ref="(el) => setModelFormRef(entry.id, el)"
++                    :disabled="busy"
++                    @update:busy="busy = $event"
++                  />
++                  <template #footer>
++                    <v-btn variant="text" :disabled="busy" @click="skipModel">
++                      {{ tm('guide.skipStep') }}
++                    </v-btn>
++                    <div class="widget-card__actions">
++                      <v-btn
++                        variant="tonal"
++                        prepend-icon="mdi-connection"
++                        :loading="Boolean(modelForm?.testing)"
++                        :disabled="busy || !modelForm?.ready"
++                        @click="testModel"
++                      >
++                        {{ tm('guide.testConnection') }}
++                      </v-btn>
++                      <v-btn
++                        variant="tonal"
++                        color="primary"
++                        append-icon="mdi-arrow-right"
++                        :loading="busy && !modelForm?.testing"
++                        :disabled="busy || !modelForm?.ready"
++                        @click="saveModel"
++                      >
++                        {{ tm('guide.saveContinue') }}
++                      </v-btn>
++                    </div>
++                  </template>
++                </OnboardingWidgetCard>
++
++                <!-- Inline Widget: Try Model -->
++                <OnboardingWidgetCard
++                  v-else-if="entry.widget === 'trial' && entry.typingDone !== false"
++                  :status="entry.widgetStatus"
++                  icon="mdi-chat-processing-outline"
++                  :title="tm('guide.trialTitle')"
++                  :badge-text="selectedModel"
++                  badge-tone="ready"
++                  body-variant="trial"
++                  :summary="resolveSummaryText(entry)"
++                >
++                  <p class="trial-hint">{{ tm('guide.trialHint') }}</p>
++                  <div class="starter-prompts">
++                    <button
++                      v-for="(promptKey, chipIndex) in starterPromptKeys"
++                      :key="promptKey"
++                      type="button"
++                      class="starter-chip"
++                      :style="{ '--chip-index': chipIndex }"
++                      :disabled="busy || isChatRunning || chatInitializing"
++                      @click="sendLiveMessage(tm(promptKey))"
++                    >
++                      <v-icon icon="mdi-star-four-points-outline" size="15" />
++                      <span>{{ tm(promptKey) }}</span>
++                    </button>
++                  </div>
++                  <template #footer>
++                    <v-btn
++                      variant="text"
++                      :disabled="busy || isChatRunning"
++                      @click="reopenWidget('model')"
++                    >
++                      {{ tm('guide.changeModel') }}
++                    </v-btn>
++                    <v-btn
++                      variant="tonal"
++                      color="primary"
++                      append-icon="mdi-arrow-right"
++                      :disabled="busy || isChatRunning"
++                      @click="openPlatformStep()"
++                    >
++                      {{ tm('guide.continuePlatform') }}
++                    </v-btn>
++                  </template>
++                </OnboardingWidgetCard>
++
++                <!-- Inline Widget: Messaging Platform Adapter -->
++                <OnboardingWidgetCard
++                  v-else-if="entry.widget === 'platform' && entry.typingDone !== false"
++                  :status="entry.widgetStatus"
++                  icon="mdi-robot-outline"
++                  :title="tm('guide.platform')"
++                  :badge-text="tm('guide.statusPending')"
++                  footer-layout="platform"
++                  :summary="resolveSummaryText(entry)"
++                  :action-label="tm(entry.widgetStatus === 'done' ? 'guide.edit' : 'guide.configure')"
++                  :action-disabled="busy || platformLoading || isChatRunning"
++                  @action="reopenWidget('platform')"
++                >
++                  <OnboardingPlatform
++                    :ref="(el) => setPlatformFormRef(entry.id, el)"
++                    :disabled="busy || isChatRunning"
++                    @saved="completePlatformStep"
++                    @update:busy="busy = $event"
++                    @update:loading="platformLoading = $event"
++                  />
++                  <template #footer>
++                    <span id="guide-adapter-skip-hint" class="widget-card__hint">
++                      {{ tm('guide.adapterSkipHint') }}
++                    </span>
++                    <div class="widget-card__actions">
++                      <v-btn
++                        variant="text"
++                        :disabled="busy || platformLoading"
++                        aria-describedby="guide-adapter-skip-hint"
++                        @click="skipPlatform"
++                      >
++                        {{ tm('guide.skipStep') }}
++                      </v-btn>
++                      <v-btn
++                        variant="tonal"
++                        color="primary"
++                        append-icon="mdi-arrow-right"
++                        :loading="busy"
++                        :disabled="busy || !platformForm?.canSave"
++                        @click="savePlatform"
++                      >
++                        {{ tm('guide.saveContinue') }}
++                      </v-btn>
++                    </div>
++                  </template>
++                </OnboardingWidgetCard>
++
++                <!-- Inline Widget: Welcome Celebration -->
++                <OnboardingWidgetCard
++                  v-else-if="entry.widget === 'welcome' && entry.typingDone !== false"
++                  variant="welcome"
++                >
++                  <OnboardingWelcome />
++                  <v-radio-group
++                    v-if="desktopPreferences"
++                    v-model="desktopHome"
++                    :label="settingsTm('desktopHome.title')"
++                    :disabled="savingDesktopPreferences"
++                    hide-details
++                    inline
++                  >
++                    <v-radio value="chat" :label="settingsTm('desktopHome.chat')" />
++                    <v-radio value="bot" :label="settingsTm('desktopHome.bot')" />
++                  </v-radio-group>
++                  <p v-if="desktopPreferenceError" role="alert" class="text-error">
++                    {{ settingsTm('desktopHome.saveError') }}
++                  </p>
++                  <div class="widget-welcome-actions">
++                    <v-btn
++                      v-if="modelReady && !desktopPreferences"
++                      variant="text"
++                      prepend-icon="mdi-chat-outline"
++                      :disabled="busy || isChatRunning"
++                      @click="openChatPage"
++                    >
++                      {{ tm('guide.enterChat') }}
++                    </v-btn>
++                    <v-btn
++                      variant="tonal"
++                      color="primary"
++                      append-icon="mdi-arrow-right"
++                      :disabled="busy || isChatRunning"
++                      :loading="savingDesktopPreferences"
++                      @click="close"
++                    >
++                      {{ tm('guide.start') }}
++                    </v-btn>
++                  </div>
++                </OnboardingWidgetCard>
++              </div>
++            </div>
++          </template>
++        </div>
++      </section>
++
++      <p v-if="desktopPreferenceError && stage !== 'done'" role="alert" class="text-error text-center">
++        {{ settingsTm('desktopHome.saveError') }}
++      </p>
++
++      <!-- Floating ChatUI Composer Shell -->
++      <section
++        v-if="stage !== 'done' || modelReady"
++        ref="composerShell"
++        class="composer-shell onboarding-composer"
++      >
++        <Transition name="float-pop">
++          <button
++            v-if="isAwayFromBottom && !shouldStickToBottom"
++            class="scroll-to-bottom"
++            type="button"
++            :aria-label="chatTm('actions.scrollToBottom')"
++            :title="chatTm('actions.scrollToBottom')"
++            @click="scrollToBottom(true)"
++          >
++            <ArrowDown :size="20" :stroke-width="1.75" aria-hidden="true" />
++          </button>
++        </Transition>
++
++        <Transition name="float-pop">
++          <div v-if="showQuickBar" class="onboarding-quickbar">
++            <div class="composer-status">
++              <v-btn
++                v-if="stage !== 'notice' && stage !== 'done'"
++                size="small"
++                variant="text"
++                :disabled="busy || platformLoading || isChatRunning"
++                @click="close"
++              >
++                {{ tm('guide.skipAll') }}
++              </v-btn>
++            </div>
++
++            <div v-if="stage === 'chat' && hasLiveChat" class="composer-shortcuts">
++              <v-btn
++                size="small"
++                variant="text"
++                prepend-icon="mdi-tune-variant"
++                :disabled="busy || isChatRunning"
++                @click="reopenWidget('model')"
++              >
++                {{ tm('guide.changeModel') }}
++              </v-btn>
++              <v-btn
++                size="small"
++                variant="tonal"
++                color="primary"
++                append-icon="mdi-arrow-right"
++                :disabled="busy || isChatRunning"
++                @click="openPlatformStep()"
++              >
++                {{ tm('guide.continuePlatform') }}
++              </v-btn>
++            </div>
++          </div>
++        </Transition>
++
++        <ChatInput
++          ref="inputRef"
++          v-model:prompt="draft"
++          :staged-images-url="[]"
++          staged-audio-url=""
++          :staged-files="[]"
++          :disabled="busy || platformLoading"
++          minimal
++          :show-settings="false"
++          :show-provider-selector="false"
++          :is-recording="false"
++          :is-running="isChatRunning"
++          :session-id="currSessionId || null"
++          :current-session="currentSession"
++          config-id="default"
++          send-shortcut="enter"
++          :placeholder="composerPlaceholder"
++          @send="handleComposerSend"
++          @stop="stopCurrentSession"
++        />
++      </section>
++    </template>
++  </section>
++</template>
++
++<script setup lang="ts">
++import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
++import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router';
++import { ArrowDown } from '@lucide/vue';
++import { authApi, chatApi, configRouteApi } from '@/api/v1';
++import { useModuleI18n } from '@/i18n/composables';
++import { useAuthStore } from '@/stores/auth';
++import { useCustomizerStore } from '@/stores/customizer';
++import { useMessages, type ChatRecord } from '@/composables/useMessages';
++import type { Session } from '@/composables/useSessions';
++import { buildWebchatUmoDetails } from '@/utils/chatConfigBinding';
++import { getPluginInstallReturnUrl } from '@/utils/pluginInstallLink.mjs';
++import OnboardingModel from '@/components/onboarding/OnboardingModel.vue';
++import OnboardingPlatform from '@/components/onboarding/OnboardingPlatform.vue';
++import OnboardingWelcome from '@/components/onboarding/OnboardingWelcome.vue';
++import OnboardingWidgetCard from '@/components/onboarding/OnboardingWidgetCard.vue';
++import {
++  useOnboardingTimeline,
++  type GuideStreamEntry,
++} from '@/components/onboarding/useOnboardingTimeline';
++import ReadmeDialog from '@/components/shared/ReadmeDialog.vue';
++import ChatMessageList from '@/components/chat/ChatMessageList.vue';
++import ChatInput from '@/components/chat/ChatInput.vue';
++
++type OnboardingStage = 'notice' | 'model' | 'chat' | 'platform' | 'done';
++
++const emit = defineEmits<{
++  (event: 'model-saved', payload: { providerId: string; modelName: string }): void;
++  (event: 'session-created', sessionId: string): void;
++  (event: 'open-session', sessionId?: string): void;
++}>();
++
++const FIRST_NOTICE_SEEN_KEY = 'astrbot:first_notice_seen:v1';
++const starterPromptKeys = ['guide.starterIntro', 'guide.starterTest'] as const;
++
++const { tm } = useModuleI18n('features/welcome');
++const { tm: chatTm } = useModuleI18n('features/chat');
++const { tm: settingsTm } = useModuleI18n('features/settings');
++const desktopPreferences = window.astrbotDesktop?.saveLaunchPreferences;
++const desktopHome = ref<AstrBotDesktopHome>('bot');
++const savingDesktopPreferences = ref(false);
++const desktopPreferenceError = ref(false);
++void window.astrbotDesktop?.getLaunchPreferences?.().then((preferences) => {
++  if (preferences) desktopHome.value = preferences.home;
++});
++const authStore = useAuthStore();
++const router = useRouter();
++const route = useRoute();
++const customizer = useCustomizerStore();
++const isDark = computed(() => customizer.uiTheme === 'PurpleThemeDark');
++
++const ready = ref(false);
++const scrollContainer = ref<HTMLElement>();
++const streamFeed = ref<HTMLElement>();
++const composerShell = ref<HTMLElement>();
++const inputRef = ref<InstanceType<typeof ChatInput>>();
++const modelForm = ref<InstanceType<typeof OnboardingModel>>();
++const platformForm = ref<InstanceType<typeof OnboardingPlatform>>();
++
++const stage = ref<OnboardingStage>('notice');
++const completed = ref(false);
++const busy = ref(false);
++const platformLoading = ref(false);
++const modelReady = ref(false);
++const selectedModel = ref('');
++const selectedModelName = ref('');
++const hasLiveChat = ref(false);
++
++const draft = ref('');
++const currSessionId = ref('');
++const currentSession = ref<Session | null>(null);
++const chatInitializing = ref(false);
++
++const {
++  timeline,
++  activeWidgetId,
++  shouldStickToBottom,
++  isAwayFromBottom,
++  resolveEntryText,
++  resolveDisplayedText,
++  resolveSummaryText,
++  handleStreamScroll,
++  scrollToBottom,
++  flushTypingQueue,
++  startInitialTyping,
++  findActiveWidget,
++  deactivateActiveFormWidgets,
++  pushGuideMessage,
++  appendLiveChatExchange,
++} = useOnboardingTimeline({
++  translate: (key, params) => tm(key, params),
++  hasLiveChat,
++  scrollContainer,
++  streamFeed,
++  composerShell,
++  onDeactivateFormWidgets: () => {
++    modelForm.value = undefined;
++    platformForm.value = undefined;
++    platformLoading.value = false;
++  },
++});
++
++const {
++  activeMessages,
++  isSessionRunning,
++  isMessageStreaming,
++  createLocalExchange,
++  sendMessageStream,
++  sendButtonInteraction,
++  stopSession,
++} = useMessages({
++  currentSessionId: currSessionId,
++  onStreamUpdate: () => {
++    if (shouldStickToBottom.value) {
++      scrollToBottom();
++    }
++  },
++});
++
++const isChatRunning = computed(() =>
++  Boolean(currSessionId.value && isSessionRunning(currSessionId.value)),
++);
++const showQuickBar = computed(() => stage.value !== 'notice' && stage.value !== 'done');
++const composerPlaceholder = computed(() => {
++  if (stage.value === 'done') return tm('guide.placeholderDone');
++  if (modelReady.value) return tm('guide.placeholderChat');
++  return tm('guide.placeholderSetup');
++});
++
++function setModelFormRef(entryId: string, el: unknown) {
++  if (entryId !== activeWidgetId.value) return;
++  modelForm.value = (el as InstanceType<typeof OnboardingModel> | null) || undefined;
++}
++
++function setPlatformFormRef(entryId: string, el: unknown) {
++  if (entryId !== activeWidgetId.value) return;
++  platformForm.value = (el as InstanceType<typeof OnboardingPlatform> | null) || undefined;
++}
++
++function toggleNoticeExpanded(entry: GuideStreamEntry) {
++  if (!entry.expanded) {
++    entry.expandedMounted = true;
++    entry.expanded = true;
++  } else {
++    entry.expanded = false;
++  }
++}
++
++function isChatRecordStreaming(record: ChatRecord): boolean {
++  const index = activeMessages.value.indexOf(record);
++  if (index < 0) return false;
++  return isMessageStreaming(record, index);
++}
++
++let mounted = true;
++
++async function checkAccess() {
++  ready.value = false;
++  const redirect = getPluginInstallReturnUrl(router, route.query.redirect);
++  if (!authStore.has_token()) {
++    void router.replace({ path: '/auth/login', query: { redirect } });
++    return;
++  }
++  try {
++    const setupStatus = await authApi.setupStatus();
++    if (!mounted) return;
++    if (setupStatus.data.status !== 'ok') {
++      throw new Error('Unable to check setup status');
++    }
++    if (setupStatus.data?.data?.setup_required) {
++      void router.replace({ path: '/auth/setup', query: { redirect } });
++      return;
++    }
++    ready.value = true;
++    startInitialTyping();
++  } catch {
++    if (mounted) {
++      void router.replace({ path: '/auth/login', query: { redirect } });
++    }
++  }
++}
++
++onMounted(() => {
++  void checkAccess();
++});
++
++onBeforeUnmount(() => {
++  mounted = false;
++});
++
++function confirmNotice() {
++  if (busy.value || stage.value !== 'notice') return;
++  flushTypingQueue();
++  const active = findActiveWidget('notice');
++  if (active) {
++    active.widgetStatus = 'done';
++    active.summaryKey = 'guide.summaryNoticeDone';
++  }
++  try {
++    localStorage.setItem(FIRST_NOTICE_SEEN_KEY, '1');
++  } catch {
++    // Ignore storage restrictions.
++  }
++  pushGuideMessage({ role: 'user', textKey: 'guide.userConfirmedNotice' }, 'user');
++  stage.value = 'model';
++  pushGuideMessage(
++    {
++      role: 'assistant',
++      textKey: 'guide.agentAskModel',
++      widget: 'model',
++      widgetStatus: 'active',
++    },
++    'widget-model',
++  );
++}
++
++async function testModel() {
++  if (busy.value || platformLoading.value || isChatRunning.value) return;
++  await modelForm.value?.test();
++}
++
++async function saveModel() {
++  if (busy.value || platformLoading.value || isChatRunning.value) return;
++  const active = findActiveWidget('model');
++  if (!active || !modelForm.value) return;
++
++  busy.value = true;
++  try {
++    const saved = await modelForm.value.save(true);
++    if (!saved) return;
++
++    const wasReady = modelReady.value;
++    modelReady.value = true;
++    selectedModel.value = saved.providerId;
++    selectedModelName.value = saved.modelName;
++    emit('model-saved', {
++      providerId: saved.providerId,
++      modelName: saved.modelName,
++    });
++
++    active.widgetStatus = 'done';
++    active.summaryKey = 'guide.summaryModelDone';
++    active.summaryParams = { model: saved.providerId };
++    modelForm.value = undefined;
++    flushTypingQueue();
++
++    pushGuideMessage(
++      {
++        role: 'user',
++        textKey: 'guide.userConfiguredModel',
++        textParams: { model: saved.providerId },
++      },
++      'user',
++    );
++
++    if (completed.value) {
++      stage.value = 'done';
++      pushGuideMessage(
++        {
++          role: 'assistant',
++          textKey: 'guide.agentModelUpdated',
++          textParams: { model: saved.providerId },
++        },
++        'guide',
++      );
++    } else {
++      stage.value = 'chat';
++      pushGuideMessage(
++        {
++          role: 'assistant',
++          textKey: wasReady ? 'guide.agentModelUpdated' : 'guide.agentModelReady',
++          textParams: { model: saved.providerId },
++          widget: 'trial',
++          widgetStatus: 'active',
++        },
++        'widget-trial',
++      );
++      void ensureChatSession().catch(() => undefined);
++    }
++    void nextTick(() => inputRef.value?.focusInput());
++  } finally {
++    busy.value = false;
++  }
++}
++
++function skipModel() {
++  if (busy.value || platformLoading.value || isChatRunning.value) return;
++  flushTypingQueue();
++  const active = findActiveWidget('model');
++  if (active) {
++    active.widgetStatus = 'skipped';
++    active.summaryKey = 'guide.summaryModelSkipped';
++  }
++  modelForm.value = undefined;
++  pushGuideMessage({ role: 'user', textKey: 'guide.userSkippedModel' }, 'user');
++  if (completed.value) {
++    stage.value = 'done';
++    return;
++  }
++  openPlatformStep(false, 'guide.agentAskPlatformAfterModelSkip');
++}
++
++function openPlatformStep(
++  emitUserTurn = true,
++  promptKey: 'guide.agentAskPlatform' | 'guide.agentAskPlatformAfterModelSkip' = 'guide.agentAskPlatform',
++) {
++  if (busy.value || platformLoading.value || isChatRunning.value) return;
++  if (stage.value === 'platform' && findActiveWidget('platform')) {
++    scrollToBottom(true);
++    return;
++  }
++  const activeTrial = findActiveWidget('trial');
++  if (activeTrial) {
++    activeTrial.widgetStatus = hasLiveChat.value ? 'done' : 'skipped';
++    activeTrial.summaryKey = hasLiveChat.value
++      ? 'guide.summaryTrialDone'
++      : 'guide.summaryTrialSkipped';
++  }
++  flushTypingQueue();
++  if (emitUserTurn) {
++    pushGuideMessage({ role: 'user', textKey: 'guide.userOpenPlatform' }, 'user');
++  }
++  stage.value = 'platform';
++  pushGuideMessage(
++    {
++      role: 'assistant',
++      textKey: promptKey,
++      widget: 'platform',
++      widgetStatus: 'active',
++    },
++    'widget-platform',
++  );
++}
++
++async function savePlatform() {
++  if (busy.value || platformLoading.value || isChatRunning.value) return;
++  await platformForm.value?.save();
++}
++
++function completePlatformStep(savedId: string) {
++  flushTypingQueue();
++  const active = findActiveWidget('platform');
++  if (active) {
++    active.widgetStatus = 'done';
++    active.summaryKey = 'guide.summaryPlatformDone';
++    active.summaryParams = { platform: savedId };
++  }
++  platformForm.value = undefined;
++  platformLoading.value = false;
++  pushGuideMessage(
++    {
++      role: 'user',
++      textKey: 'guide.userConfiguredPlatform',
++      textParams: { platform: savedId },
++    },
++    'user',
++  );
++  showWelcome();
++}
++
++function skipPlatform() {
++  if (busy.value || platformLoading.value || isChatRunning.value) return;
++  flushTypingQueue();
++  const active = findActiveWidget('platform');
++  if (active) {
++    active.widgetStatus = 'skipped';
++    active.summaryKey = 'guide.summaryPlatformSkipped';
++  }
++  platformForm.value = undefined;
++  platformLoading.value = false;
++  pushGuideMessage({ role: 'user', textKey: 'guide.userSkippedPlatform' }, 'user');
++  showWelcome();
++}
++
++function showWelcome() {
++  stage.value = 'done';
++  if (completed.value) {
++    scrollToBottom(true);
++    return;
++  }
++  completed.value = true;
++  pushGuideMessage(
++    {
++      role: 'assistant',
++      textKey: 'guide.agentAllDone',
++      widget: 'welcome',
++      widgetStatus: 'active',
++    },
++    'widget-welcome',
++  );
++}
++
++function reopenWidget(kind: 'model' | 'platform') {
++  if (busy.value || platformLoading.value || isChatRunning.value) return;
++  flushTypingQueue();
++  deactivateActiveFormWidgets('skipped');
++  if (kind === 'model') {
++    stage.value = 'model';
++    pushGuideMessage({ role: 'user', textKey: 'guide.userReopenModel' }, 'user');
++    pushGuideMessage(
++      {
++        role: 'assistant',
++        textKey: 'guide.agentAskModel',
++        widget: 'model',
++        widgetStatus: 'active',
++      },
++      'widget-model',
++    );
++  } else {
++    pushGuideMessage({ role: 'user', textKey: 'guide.userReopenPlatform' }, 'user');
++    openPlatformStep(false);
++  }
++}
++
++let pendingSessionPromise: Promise<string> | null = null;
++
++async function ensureChatSession(): Promise<string> {
++  if (currSessionId.value) return currSessionId.value;
++  if (pendingSessionPromise) return pendingSessionPromise;
++  chatInitializing.value = true;
++  pendingSessionPromise = (async () => {
++    try {
++      const response = await chatApi.createSession();
++      const session = response.data?.data as Session;
++      currSessionId.value = session.session_id;
++      currentSession.value = session;
++      const umo = buildWebchatUmoDetails(session.session_id, false).umo;
++      await configRouteApi.upsert(umo, { config_id: 'default' });
++      emit('session-created', session.session_id);
++      return session.session_id;
++    } finally {
++      chatInitializing.value = false;
++      pendingSessionPromise = null;
++    }
++  })();
++  return pendingSessionPromise;
++}
++
++async function sendLiveMessage(text: string) {
++  const trimmed = text.trim();
++  if (!trimmed || busy.value || platformLoading.value || !modelReady.value) {
++    return;
++  }
++  flushTypingQueue();
++  try {
++    const sessionId = await ensureChatSession();
++    const parts = [{ type: 'plain', text: trimmed }];
++    const messageId = crypto.randomUUID?.() || `${Date.now()}-${Math.random()}`;
++    const { userRecord, botRecord } = createLocalExchange({
++      sessionId,
++      messageId,
++      parts,
++    });
++    hasLiveChat.value = true;
++    appendLiveChatExchange(userRecord, botRecord);
++
++    sendMessageStream({
++      sessionId,
++      messageId,
++      parts,
++      transport: 'sse',
++      enableStreaming: true,
++      enableReasoning: true,
++      selectedProvider: selectedModel.value || '',
++      selectedModel: selectedModelName.value || '',
++      userRecord,
++      botRecord,
++    });
++  } catch {
++    pushGuideMessage({ role: 'assistant', textKey: 'guide.agentChatFailed' }, 'guide');
++  }
++}
++
++function handleButtonClick(payload: { message: ChatRecord; callbackData: string }) {
++  if (!currSessionId.value) return;
++  sendButtonInteraction({
++    sessionId: currSessionId.value,
++    sourceMessageId: payload.message.id,
++    callbackData: payload.callbackData,
++  });
++}
++
++async function stopCurrentSession() {
++  if (!currSessionId.value) return;
++  try {
++    await stopSession(currSessionId.value);
++  } catch (error) {
++    console.error('Failed to stop onboarding chat session:', error);
++  }
++}
++
++async function handleComposerSend() {
++  const text = draft.value.trim();
++  if (!text || busy.value || platformLoading.value || isChatRunning.value) return;
++  draft.value = '';
++  const normalized = text.toLowerCase();
++
++  if (stage.value === 'notice') {
++    if (/^(跳过|跳过引导|skip|skip setup|スキップ|пропустить)$/i.test(normalized)) {
++      close();
++      return;
++    }
++    if (/^(继续|确认|同意|已阅读|我已阅读|ok|yes|continue|next|続行|はい|同意|далее|продолжить|да)$/i.test(normalized)) {
++      confirmNotice();
++      return;
++    }
++    flushTypingQueue();
++    pushGuideMessage({ role: 'user', rawText: text }, 'user');
++    pushGuideMessage({ role: 'assistant', textKey: 'guide.agentHintNotice' }, 'guide');
++    return;
++  }
++
++  if (stage.value === 'model') {
++    if (/^(跳过|跳过此步|跳过模型|skip|スキップ|пропустить)$/i.test(normalized)) {
++      skipModel();
++      return;
++    }
++    if (!modelReady.value) {
++      flushTypingQueue();
++      pushGuideMessage({ role: 'user', rawText: text }, 'user');
++      pushGuideMessage({ role: 'assistant', textKey: 'guide.agentHintModel' }, 'guide');
++      return;
++    }
++  }
++
++  if (stage.value === 'chat') {
++    if (/^(下一步|继续|连接平台|连接消息平台|平台|next|continue|platform|次へ|続行|プラットフォーム|далее|продолжить|платформ[ау]?)$/i.test(normalized)) {
++      openPlatformStep();
++      return;
++    }
++  }
++
++  if (stage.value === 'platform') {
++    if (/^(跳过|跳过此步|跳过平台|skip|スキップ|пропустить)$/i.test(normalized)) {
++      skipPlatform();
++      return;
++    }
++    if (!modelReady.value) {
++      flushTypingQueue();
++      pushGuideMessage({ role: 'user', rawText: text }, 'user');
++      pushGuideMessage({ role: 'assistant', textKey: 'guide.agentAskPlatform' }, 'guide');
++      return;
++    }
++  }
++
++  if (modelReady.value) {
++    await sendLiveMessage(text);
++  }
++}
++
++async function close() {
++  if (busy.value || platformLoading.value || isChatRunning.value || savingDesktopPreferences.value) return;
++  if (desktopPreferences) {
++    savingDesktopPreferences.value = true;
++    desktopPreferenceError.value = false;
++    try {
++      const result = await desktopPreferences(desktopHome.value, true);
++      if (!result.ok) throw new Error(result.reason ?? '');
++    } catch {
++      desktopPreferenceError.value = true;
++      return;
++    } finally {
++      savingDesktopPreferences.value = false;
++    }
++  }
++  const redirect = getPluginInstallReturnUrl(router, route.query.redirect);
++  void router.replace(redirect || (desktopPreferences && desktopHome.value === 'chat' ? '/chat' : '/welcome'));
++}
++
++function openChatPage() {
++  if (busy.value || platformLoading.value || isChatRunning.value) return;
++  emit('open-session', currSessionId.value || undefined);
++}
++
++onBeforeRouteLeave(() => !busy.value && !platformLoading.value && !isChatRunning.value);
++</script>
++
++<style scoped>
++.onboarding-chat {
++  flex: 1;
++  min-height: 0;
++  height: 100%;
++  display: flex;
++  flex-direction: column;
++  position: relative;
++  min-width: 0;
++  width: 100%;
++}
++
++.onboarding-loading {
++  flex: 1;
++  display: flex;
++  align-items: center;
++  justify-content: center;
++}
++
++.messages-panel {
++  flex: 1;
++  min-height: 0;
++  overflow-x: hidden;
++  overflow-y: auto;
++  overscroll-behavior-y: contain;
++  overflow-anchor: auto;
++  padding: 24px 0 calc(var(--chat-composer-height, 108px) + 34px);
++  scroll-padding-bottom: calc(var(--chat-composer-height, 108px) + 34px);
++}
++
++.messages-list-shell {
++  width: var(--chat-content-width, 76%);
++  max-width: var(--chat-content-max-width, 760px);
++  margin: 0 auto;
++}
++
++.stream-feed {
++  display: flex;
++  flex-direction: column;
++  gap: 20px;
++}
++
++.stream-chat-segment {
++  animation: message-spring-up 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
++}
++
++.stream-chat-segment :deep(.chat-message-list) {
++  padding: 0;
++}
++
++.stream-chat-segment :deep(.messages-list) {
++  gap: 20px;
++}
++
++.message-row {
++  display: flex;
++  align-items: flex-start;
++  gap: 12px;
++  width: 100%;
++}
++
++.message-row.from-user {
++  justify-content: flex-end;
++  transform-origin: right bottom;
++  animation: message-spring-up 300ms cubic-bezier(0.22, 1, 0.36, 1) both;
++}
++
++.message-row.from-bot {
++  transform-origin: left bottom;
++  animation: message-spring-up 340ms cubic-bezier(0.22, 1, 0.36, 1) both;
++}
++
++.message-row.from-bot .bot-avatar-symbol {
++  animation: star-pop 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
++}
++
++.message-stack {
++  display: flex;
++  flex-direction: column;
++  gap: 10px;
++  min-width: 0;
++  flex: 1;
++}
++
++.message-row.from-user .message-stack {
++  flex: 0 1 auto;
++  max-width: min(76%, 560px);
++  align-items: flex-end;
++}
++
++.bot-avatar {
++  flex-shrink: 0;
++  margin-top: 2px;
++  color: rgb(var(--v-theme-primary));
++  user-select: none;
++}
++
++.bot-avatar-symbol {
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  font-size: 30px;
++  margin-top: -2px;
++  line-height: 0;
++  pointer-events: none;
++}
++
++.message-bubble {
++  border-radius: 8px;
++  padding: 10px 14px;
++  line-height: 1.65;
++  overflow-wrap: anywhere;
++}
++
++.message-bubble.user {
++  padding: 12px 18px;
++  font-size: 15px;
++  border-radius: 16px;
++  background: rgba(var(--v-theme-primary), 0.16);
++  color: var(--v-theme-primaryText);
++}
++
++.message-bubble.bot {
++  padding: 6px 0 0;
++  background: transparent;
++}
++
++.agent-copy {
++  margin: 0;
++  font-size: 15px;
++  line-height: 1.65;
++  color: rgb(var(--v-theme-on-surface));
++}
++
++.plain-content {
++  white-space: pre-wrap;
++}
++
++.trial-hint {
++  margin: 0;
++  font-size: 14px;
++  line-height: 1.6;
++  color: rgba(var(--v-theme-on-surface), 0.78);
++}
++
++.starter-prompts {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 8px;
++}
++
++.starter-chip {
++  display: inline-flex;
++  align-items: center;
++  gap: 6px;
++  padding: 8px 14px;
++  border: 1px solid rgba(var(--v-theme-primary), 0.22);
++  border-radius: var(--astrbot-radius-pill);
++  background: rgba(var(--v-theme-primary), 0.05);
++  color: rgb(var(--v-theme-on-surface));
++  font-size: 13px;
++  line-height: 1.4;
++  cursor: pointer;
++  animation: chip-pop 320ms cubic-bezier(0.22, 1, 0.36, 1) calc(var(--chip-index, 0) * 70ms + 80ms) both;
++  transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.15s ease;
++}
++
++.starter-chip:hover:not(:disabled),
++.starter-chip:focus-visible:not(:disabled) {
++  background: rgba(var(--v-theme-primary), 0.12);
++  border-color: rgba(var(--v-theme-primary), 0.55);
++  transform: translateY(-1px);
++}
++
++.starter-chip:disabled {
++  opacity: 0.55;
++  cursor: not-allowed;
++}
++
++.notice-expand-grid {
++  display: grid;
++  grid-template-rows: 0fr;
++  opacity: 0;
++  transition:
++    grid-template-rows 280ms cubic-bezier(0.22, 1, 0.36, 1),
++    opacity 200ms ease;
++}
++
++.notice-expand-grid--open {
++  grid-template-rows: 1fr;
++  opacity: 1;
++}
++
++.notice-expand-grid__inner {
++  min-height: 0;
++  overflow: hidden;
++}
++
++.widget-card__body--reopened {
++  padding: 14px 20px;
++  max-height: 360px;
++  overflow-y: auto;
++  overscroll-behavior: contain;
++  border-top: 1px solid rgba(var(--v-theme-borderLight), 0.32);
++}
++
++.widget-welcome-actions {
++  display: flex;
++  align-items: center;
++  justify-content: center;
++  gap: 10px;
++  flex-wrap: wrap;
++  padding: 0 18px 24px;
++}
++
++/* Native ChatUI floating composer shell */
++.composer-shell {
++  position: absolute;
++  right: 0;
++  bottom: 0;
++  left: 0;
++  z-index: 3;
++  isolation: isolate;
++  pointer-events: none;
++  background: transparent;
++  padding: 0 0 18px;
++}
++
++.composer-shell::before {
++  content: '';
++  position: absolute;
++  z-index: 0;
++  top: -26px;
++  right: 0;
++  bottom: 0;
++  left: 0;
++  pointer-events: none;
++  background: linear-gradient(
++    180deg,
++    transparent 0%,
++    var(--chat-page-bg, rgb(var(--v-theme-surface))) 24px
++  );
++}
++
++.scroll-to-bottom {
++  position: absolute;
++  top: -48px;
++  left: 50%;
++  transform: translateX(-50%);
++  z-index: 2;
++  width: 36px;
++  height: 36px;
++  display: flex;
++  align-items: center;
++  justify-content: center;
++  border: 1px solid rgba(var(--v-theme-on-surface), 0.12);
++  border-radius: 50%;
++  background: rgb(var(--v-theme-surface));
++  color: rgb(var(--v-theme-on-surface));
++  cursor: pointer;
++  pointer-events: auto;
++}
++
++.scroll-to-bottom:hover {
++  background: rgb(var(--v-theme-surface-variant));
++}
++
++.onboarding-quickbar {
++  position: relative;
++  z-index: 1;
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 8px;
++  flex-wrap: wrap;
++  width: var(--chat-content-width, 76%);
++  max-width: var(--chat-content-max-width, 760px);
++  margin: 0 auto 8px;
++  pointer-events: auto;
++}
++
++.onboarding-quickbar :deep(.v-btn) {
++  text-transform: none;
++  letter-spacing: 0;
++  border-radius: var(--astrbot-radius-pill);
++}
++
++.composer-status,
++.composer-shortcuts {
++  display: flex;
++  align-items: center;
++  gap: 6px;
++  flex-wrap: wrap;
++}
++
++.composer-shortcuts {
++  margin-inline-start: auto;
++}
++
++.composer-shell :deep(.input-area) {
++  position: relative;
++  z-index: 1;
++  padding-top: 0;
++  padding-inline: 0;
++  border-top: 0;
++  pointer-events: none;
++  background: transparent;
++}
++
++.composer-shell :deep(.input-container) {
++  pointer-events: auto;
++}
++
++.float-pop-enter-active {
++  transition:
++    opacity 220ms ease,
++    transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
++}
++
++.float-pop-leave-active {
++  transition:
++    opacity 160ms ease,
++    transform 180ms ease;
++}
++
++.float-pop-enter-from,
++.float-pop-leave-to {
++  opacity: 0;
++  transform: translateY(10px) scale(0.94);
++}
++
++.scroll-to-bottom.float-pop-enter-from,
++.scroll-to-bottom.float-pop-leave-to {
++  transform: translate(-50%, 10px) scale(0.88);
++}
++
++@keyframes message-spring-up {
++  0% {
++    opacity: 0;
++    transform: translateY(18px) scale(0.975);
++  }
++  100% {
++    opacity: 1;
++    transform: translateY(0) scale(1);
++  }
++}
++
++@keyframes star-pop {
++  0% {
++    opacity: 0;
++    transform: scale(0.45) rotate(-45deg);
++  }
++  70% {
++    opacity: 1;
++    transform: scale(1.08) rotate(8deg);
++  }
++  100% {
++    opacity: 1;
++    transform: scale(1) rotate(0deg);
++  }
++}
++
++@keyframes chip-pop {
++  0% {
++    opacity: 0;
++    transform: translateY(10px) scale(0.95);
++  }
++  100% {
++    opacity: 1;
++    transform: translateY(0) scale(1);
++  }
++}
++
++@media (prefers-reduced-motion: reduce) {
++  .stream-chat-segment,
++  .message-row.from-user,
++  .message-row.from-bot,
++  .message-row.from-bot .bot-avatar-symbol,
++  .starter-chip {
++    animation: none !important;
++  }
++
++  .notice-expand-grid,
++  .float-pop-enter-active,
++  .float-pop-leave-active {
++    transition: none !important;
++  }
++}
++
++@media (max-width: 760px) {
++  .messages-panel {
++    padding: 18px 0 calc(var(--chat-composer-height, 96px) + 28px);
++    scroll-padding-bottom: calc(var(--chat-composer-height, 96px) + 28px);
++  }
++
++  .messages-list-shell,
++  .onboarding-quickbar {
++    width: calc(100% - 20px);
++    max-width: 100%;
++  }
++
++  .message-row.from-bot {
++    flex-direction: column;
++    align-items: stretch;
++    gap: 2px;
++  }
++
++  .message-row.from-bot .bot-avatar {
++    display: none;
++  }
++
++  .message-row.from-bot .message-stack {
++    width: 100%;
++    max-width: 100%;
++  }
++
++  .message-row.from-user .message-stack {
++    max-width: 82%;
++  }
++
++  .composer-shell {
++    padding: 0;
++  }
++
++  .onboarding-quickbar {
++    margin-bottom: 0;
++  }
++
++  .widget-card__body--reopened {
++    padding-inline: 14px;
++    max-height: min(360px, 46dvh);
++  }
++}
++</style>
+diff --git a/dashboard/src/components/onboarding/OnboardingWelcome.vue b/dashboard/src/components/onboarding/OnboardingWelcome.vue
+new file mode 100644
+index 0000000..28a28cc
+--- /dev/null
++++ b/dashboard/src/components/onboarding/OnboardingWelcome.vue
+@@ -0,0 +1,77 @@
++<template>
++  <div class="guide-welcome">
++    <div class="welcome-logo" aria-hidden="true">
++      <svg class="welcome-star welcome-star--large" width="72" height="72" viewBox="0 0 512 512">
++        <path class="welcome-trail" d="M204 278 L-180 670 L218 290 Z" />
++        <g transform="translate(0.8 32.9)">
++          <path d="m246.3 328.1-17.8 41.2c-6.4 14.8-26.9 14.8-33.3 0l-17.8-41.2c-14.9-34.2-41.8-61.4-75.3-76.3l-48.8-21.6c-14.7-6.5-14.7-27.9 0-34.4l47.2-21c34.4-15.3 61.7-43.5 76.4-78.8l18-43.7c6.3-15.2 27.3-15.2 33.6 0l18 43.7c14.7 35.3 42 63.6 76.4 78.8l47.2 21c14.7 6.5 14.7 27.9 0 34.4l-48.8 21.6c-33.5 14.8-60.4 42.1-75.3 76.2z" transform="translate(0 35)" />
++        </g>
++      </svg>
++      <svg class="welcome-star welcome-star--small" width="72" height="72" viewBox="0 0 512 512">
++        <path class="welcome-trail" d="M390 116 L760 -254 L402 128 Z" />
++        <g transform="translate(0.8 32.9)">
++          <path d="m402.2 449.3-5.3 12.2c-3.5 7.9-14.4 7.9-17.9 0l-5.3-12.2c-8.4-19.3-23.6-34.6-42.4-43l-15.4-6.9c-7.9-3.5-7.9-14.9 0-18.4l14.5-6.5c19.4-8.6 34.8-24.5 43.1-44.5l5.4-13.1c3.4-8.1 14.6-8.1 18 0l5.4 13.1c8.3 19.9 23.7 35.8 43.1 44.5l14.5 6.5c7.9 3.5 7.9 14.9 0 18.4l-15.4 6.9c-19 8.3-34.1 23.7-42.5 43z" transform="matrix(0.95 0 0 0.95 22 -278)" />
++        </g>
++      </svg>
++    </div>
++    <h2 ref="heading" tabindex="-1">{{ tm('guide.welcomeTitle') }}</h2>
++    <p class="text-body-1 text-medium-emphasis">{{ tm('guide.welcomeHint') }}</p>
++    <canvas ref="canvas" class="welcome-confetti" aria-hidden="true" />
++  </div>
++</template>
++
++<script setup lang="ts">
++import { onBeforeUnmount, onMounted, ref } from 'vue';
++import confetti from 'canvas-confetti';
++import { useModuleI18n } from '@/i18n/composables';
++
++const { tm } = useModuleI18n('features/welcome');
++const canvas = ref<HTMLCanvasElement>();
++const heading = ref<HTMLElement>();
++let celebrate: ReturnType<typeof confetti.create> | undefined;
++
++onMounted(() => {
++  heading.value?.focus({ preventScroll: true });
++  if (!canvas.value) return;
++  celebrate = confetti.create(canvas.value, { resize: true, disableForReducedMotion: true });
++  const options = {
++    particleCount: 100, spread: 60, startVelocity: 55, ticks: 200,
++    colors: ['#5B8DEF', '#47BFA8', '#F3C969', '#E88BA4'],
++  };
++  void celebrate({ ...options, angle: 60, origin: { x: 0, y: 0.68 } });
++  void celebrate({ ...options, angle: 120, origin: { x: 1, y: 0.68 } });
++});
++
++onBeforeUnmount(() => celebrate?.reset());
++</script>
++
++<style scoped>
++.guide-welcome { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; width: 100%; min-height: 240px; padding: 32px 16px 20px; text-align: center; overflow-wrap: anywhere; overflow: clip; }
++.guide-welcome h2 { font-size: 28px; line-height: 1.4; font-weight: 600; letter-spacing: 0; }
++.guide-welcome h2:focus-visible { outline: 2px solid rgb(var(--v-theme-primary)); outline-offset: 6px; }
++.guide-welcome h2, .guide-welcome p { animation: welcome-copy-in .35s ease-out .65s both; }
++.welcome-logo { position: relative; flex-shrink: 0; width: 72px; height: 72px; --flight-distance: clamp(96px, 18vw, 220px); }
++.welcome-star { position: absolute; inset: 0; overflow: visible; fill: #2f86bd; pointer-events: none; animation: welcome-star-arrive 1.3s cubic-bezier(.2, .7, .25, 1) both; }
++.welcome-star--large { --arc-pivot: calc(-1 * var(--flight-distance)); --entry-spin: -210deg; transform-origin: 30px 40px; }
++.welcome-star--small { --arc-pivot: var(--flight-distance); --entry-spin: 150deg; transform-origin: 55px 18px; animation-delay: 140ms; }
++.welcome-trail { opacity: 0; animation: welcome-trail-fade 1.3s ease-out both; }
++.welcome-star--small .welcome-trail { animation-delay: 140ms; }
++@keyframes welcome-star-arrive {
++  /* Orbit around a side pivot, then spin each star around its own center. */
++  0% { opacity: 0; transform: translateX(var(--arc-pivot)) rotate(90deg) translateX(calc(-1 * var(--arc-pivot))) rotate(var(--entry-spin)) scale(.75); }
++  15% { opacity: 1; }
++  100% { opacity: 1; transform: translateX(var(--arc-pivot)) rotate(0deg) translateX(calc(-1 * var(--arc-pivot))) rotate(0deg) scale(1); }
++}
++@keyframes welcome-trail-fade {
++  0%, 75%, 100% { opacity: 0; }
++  15% { opacity: .35; }
++}
++@keyframes welcome-copy-in {
++  from { opacity: 0; }
++  to { opacity: 1; }
++}
++@media (prefers-reduced-motion: reduce) {
++  .welcome-star, .welcome-trail, .guide-welcome h2, .guide-welcome p { animation: none; }
++}
++.welcome-confetti { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 20; }
++</style>
+diff --git a/dashboard/src/components/onboarding/OnboardingWidgetCard.vue b/dashboard/src/components/onboarding/OnboardingWidgetCard.vue
+new file mode 100644
+index 0000000..79e51d7
+--- /dev/null
++++ b/dashboard/src/components/onboarding/OnboardingWidgetCard.vue
+@@ -0,0 +1,432 @@
++<template>
++  <div
++    class="widget-card"
++    :class="variant === 'welcome' ? 'widget-card--welcome' : `widget-card--${status}`"
++  >
++    <template v-if="variant === 'welcome'">
++      <slot />
++    </template>
++
++    <Transition v-else name="widget-fold" mode="out-in">
++      <div v-if="status === 'active'" key="active" class="widget-card__pane">
++        <div class="widget-card__header">
++          <div class="widget-card__title">
++            <v-icon :icon="icon" size="18" color="primary" />
++            <h2>{{ title }}</h2>
++          </div>
++          <span
++            v-if="badgeText"
++            class="widget-badge"
++            :class="`widget-badge--${badgeTone}`"
++            :title="badgeTone === 'ready' ? badgeText : undefined"
++          >
++            <span v-if="badgeTone === 'ready'" class="status-dot" aria-hidden="true" />
++            <span class="widget-badge__label">{{ badgeText }}</span>
++          </span>
++        </div>
++
++        <div
++          class="widget-card__body"
++          :class="bodyVariant !== 'default' ? `widget-card__body--${bodyVariant}` : undefined"
++        >
++          <slot />
++        </div>
++
++        <div
++          v-if="$slots.footer"
++          class="widget-card__footer"
++          :class="footerLayout !== 'end' ? `widget-card__footer--${footerLayout}` : undefined"
++        >
++          <slot name="footer" />
++        </div>
++      </div>
++
++      <div v-else key="receipt" class="widget-card__pane">
++        <div class="widget-receipt">
++          <div class="widget-receipt__info">
++            <v-icon
++              class="widget-receipt__icon"
++              :icon="status === 'done' ? 'mdi-check-circle' : 'mdi-arrow-right-circle-outline'"
++              size="18"
++              :color="status === 'done' ? 'success' : undefined"
++            />
++            <span>{{ summary }}</span>
++          </div>
++          <v-btn
++            v-if="actionLabel"
++            size="small"
++            variant="text"
++            :disabled="actionDisabled"
++            @click="emit('action')"
++          >
++            {{ actionLabel }}
++          </v-btn>
++        </div>
++        <slot name="after-receipt" />
++      </div>
++    </Transition>
++  </div>
++</template>
++
++<script setup lang="ts">
++withDefaults(
++  defineProps<{
++    variant?: 'standard' | 'welcome';
++    status?: 'active' | 'done' | 'skipped';
++    icon?: string;
++    title?: string;
++    badgeText?: string;
++    badgeTone?: 'active' | 'ready';
++    summary?: string;
++    actionLabel?: string;
++    actionDisabled?: boolean;
++    bodyVariant?: 'default' | 'notice' | 'trial';
++    footerLayout?: 'end' | 'split' | 'platform';
++  }>(),
++  {
++    variant: 'standard',
++    status: 'active',
++    icon: '',
++    title: '',
++    badgeText: '',
++    badgeTone: 'active',
++    summary: '',
++    actionLabel: '',
++    actionDisabled: false,
++    bodyVariant: 'default',
++    footerLayout: 'end',
++  },
++);
++
++const emit = defineEmits<{ action: [] }>();
++</script>
++
++<style scoped>
++.widget-card {
++  width: 100%;
++  max-width: 100%;
++  min-width: 0;
++  border: 1px solid rgba(var(--v-theme-borderLight), 0.42);
++  border-radius: var(--astrbot-radius-card);
++  background: rgb(var(--v-theme-surface));
++  overflow: hidden;
++  transform-origin: center top;
++  animation: widget-spring-up 380ms cubic-bezier(0.22, 1, 0.36, 1) both;
++  transition: border-color 0.2s ease, box-shadow 0.2s ease, background-color 0.2s ease;
++}
++
++.widget-card__pane {
++  width: 100%;
++  min-width: 0;
++}
++
++.widget-card--active {
++  border-color: rgba(var(--v-theme-primary), 0.18);
++  box-shadow: 0 3px 16px rgba(var(--v-theme-primary), 0.035);
++}
++
++.widget-card--done,
++.widget-card--skipped {
++  background: rgba(var(--v-theme-on-surface), 0.025);
++}
++
++.widget-card--welcome {
++  border-color: rgba(var(--v-theme-primary), 0.18);
++  background: linear-gradient(
++    180deg,
++    rgba(var(--v-theme-primary), 0.04) 0%,
++    rgb(var(--v-theme-surface)) 56%
++  );
++}
++
++.widget-card__header {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 12px;
++  padding: 14px 20px;
++  border-bottom: 1px solid rgba(var(--v-theme-borderLight), 0.32);
++}
++
++.widget-card__title {
++  display: flex;
++  align-items: center;
++  gap: 8px;
++  min-width: 0;
++  flex-shrink: 0;
++}
++
++.widget-card__title h2 {
++  margin: 0;
++  font-size: 15px;
++  font-weight: 600;
++  line-height: 1.4;
++}
++
++.widget-badge {
++  display: inline-flex;
++  align-items: center;
++  gap: 6px;
++  min-width: 0;
++  flex-shrink: 1;
++  padding: 2px 10px;
++  border-radius: var(--astrbot-radius-pill);
++  font-size: 12px;
++  font-weight: 500;
++  max-width: min(240px, 58%);
++  overflow: hidden;
++  white-space: nowrap;
++}
++
++.widget-badge__label {
++  min-width: 0;
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++}
++
++.widget-badge--active {
++  background: rgba(var(--v-theme-primary), 0.11);
++  color: rgb(var(--v-theme-primary));
++}
++
++.widget-badge--ready {
++  background: rgba(var(--v-theme-success), 0.12);
++  color: rgb(var(--v-theme-on-surface));
++}
++
++.status-dot {
++  width: 7px;
++  height: 7px;
++  border-radius: 50%;
++  background: rgb(var(--v-theme-success));
++  flex-shrink: 0;
++}
++
++.widget-card__body {
++  padding: 18px 20px;
++  min-width: 0;
++}
++
++.widget-card__body :deep(.property-hint) {
++  overflow-wrap: anywhere;
++}
++
++.widget-card__body :deep(.v-field) {
++  border-radius: var(--astrbot-radius-control);
++  background: rgba(var(--v-theme-on-surface), 0.025);
++  --v-field-border-opacity: 0.2;
++}
++
++.widget-card__body--notice {
++  max-height: 360px;
++  overflow-y: auto;
++  overscroll-behavior: contain;
++  padding-block: 14px;
++}
++
++.widget-card__body--notice :deep(.markdown-body),
++.widget-card :deep(.widget-card__body--reopened .markdown-body) {
++  padding: 0;
++}
++
++.widget-card__body--notice :deep(.markdown-body > :first-child),
++.widget-card :deep(.widget-card__body--reopened .markdown-body > :first-child) {
++  margin-top: 0;
++}
++
++.widget-card__body--notice :deep(.markdown-body > :last-child),
++.widget-card :deep(.widget-card__body--reopened .markdown-body > :last-child) {
++  margin-bottom: 0;
++}
++
++.widget-card__body--notice :deep(.markdown-body h1),
++.widget-card__body--notice :deep(.markdown-body h2),
++.widget-card :deep(.widget-card__body--reopened .markdown-body h1),
++.widget-card :deep(.widget-card__body--reopened .markdown-body h2) {
++  font-size: 1.25rem;
++  margin-top: 14px;
++  margin-bottom: 10px;
++  padding-bottom: 0;
++  border-bottom: 0;
++}
++
++.widget-card__body--notice :deep(.markdown-body p),
++.widget-card :deep(.widget-card__body--reopened .markdown-body p) {
++  margin-bottom: 10px;
++}
++
++.widget-card__body--trial {
++  display: flex;
++  flex-direction: column;
++  gap: 12px;
++}
++
++.widget-card__footer {
++  display: flex;
++  align-items: center;
++  justify-content: flex-end;
++  gap: 8px;
++  flex-wrap: wrap;
++  padding: 12px 20px 14px;
++  border-top: 1px solid rgba(var(--v-theme-borderLight), 0.32);
++}
++
++.widget-card__footer--split,
++.widget-card__footer--platform {
++  justify-content: space-between;
++}
++
++.widget-card__footer :deep(.v-btn),
++.widget-receipt :deep(.v-btn),
++.widget-card--welcome :deep(.widget-welcome-actions .v-btn) {
++  text-transform: none;
++  letter-spacing: 0;
++  border-radius: var(--astrbot-radius-pill);
++}
++
++.widget-card__footer :deep(.widget-card__actions) {
++  display: flex;
++  align-items: center;
++  gap: 8px;
++  margin-inline-start: auto;
++}
++
++.widget-card__footer :deep(.widget-card__hint) {
++  font-size: 12px;
++  color: rgba(var(--v-theme-on-surface), 0.62);
++}
++
++.widget-receipt {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 12px;
++  padding: 10px 16px;
++}
++
++.widget-receipt__info {
++  display: flex;
++  align-items: center;
++  gap: 8px;
++  min-width: 0;
++  font-size: 14px;
++  color: rgba(var(--v-theme-on-surface), 0.82);
++  overflow-wrap: anywhere;
++}
++
++.widget-receipt__icon {
++  animation: check-pop 340ms cubic-bezier(0.22, 1, 0.36, 1) both;
++}
++
++.widget-fold-leave-active {
++  transition:
++    opacity 180ms ease,
++    transform 200ms cubic-bezier(0.4, 0, 1, 1);
++  transform-origin: top center;
++}
++
++.widget-fold-leave-to {
++  opacity: 0;
++  transform: translateY(-8px) scaleY(0.92);
++}
++
++.widget-fold-enter-active {
++  transition:
++    opacity 240ms ease,
++    transform 300ms cubic-bezier(0.22, 1, 0.36, 1);
++  transform-origin: top center;
++}
++
++.widget-fold-enter-from {
++  opacity: 0;
++  transform: translateY(10px) scale(0.97);
++}
++
++@keyframes widget-spring-up {
++  0% {
++    opacity: 0;
++    transform: translateY(20px) scale(0.98);
++  }
++  100% {
++    opacity: 1;
++    transform: translateY(0) scale(1);
++  }
++}
++
++@keyframes check-pop {
++  0% {
++    opacity: 0;
++    transform: scale(0.5);
++  }
++  70% {
++    opacity: 1;
++    transform: scale(1.16);
++  }
++  100% {
++    opacity: 1;
++    transform: scale(1);
++  }
++}
++
++@media (prefers-reduced-motion: reduce) {
++  .widget-card,
++  .widget-receipt__icon {
++    animation: none !important;
++  }
++
++  .widget-fold-enter-active,
++  .widget-fold-leave-active {
++    transition: none !important;
++  }
++}
++
++@media (max-width: 760px) {
++  .widget-card__header,
++  .widget-card__body,
++  .widget-card__footer {
++    padding-inline: 14px;
++  }
++
++  .widget-card__body--notice {
++    max-height: min(360px, 46dvh);
++  }
++
++  .widget-card__body--notice :deep(.markdown-body) {
++    font-size: 14px;
++  }
++
++  .widget-card__body--notice :deep(.markdown-body h1),
++  .widget-card__body--notice :deep(.markdown-body h2) {
++    font-size: 1.125rem;
++  }
++}
++
++@media (max-width: 600px) {
++  .widget-card__footer--split {
++    flex-direction: column-reverse;
++    align-items: stretch;
++    gap: 8px;
++  }
++
++  .widget-card__footer--split :deep(.widget-card__actions) {
++    display: grid;
++    grid-template-columns: repeat(2, minmax(0, 1fr));
++    width: 100%;
++    margin-inline-start: 0;
++  }
++
++  .widget-card__footer--platform {
++    flex-direction: column;
++    align-items: stretch;
++    gap: 10px;
++  }
++
++  .widget-card__footer--platform :deep(.widget-card__actions) {
++    width: 100%;
++    justify-content: flex-end;
++    flex-wrap: wrap;
++    margin-inline-start: 0;
++  }
++}
++</style>
+diff --git a/dashboard/src/components/onboarding/useOnboardingTimeline.ts b/dashboard/src/components/onboarding/useOnboardingTimeline.ts
+new file mode 100644
+index 0000000..4a06796
+--- /dev/null
++++ b/dashboard/src/components/onboarding/useOnboardingTimeline.ts
+@@ -0,0 +1,322 @@
++import { nextTick, onBeforeUnmount, onMounted, ref, watch, type Ref } from 'vue';
++import type { ChatRecord } from '@/composables/useMessages';
++
++export type WidgetKind = 'notice' | 'model' | 'trial' | 'platform' | 'welcome';
++export type WidgetStatus = 'active' | 'done' | 'skipped';
++
++export interface GuideStreamEntry {
++  kind: 'guide';
++  id: string;
++  role: 'assistant' | 'user';
++  textKey?: string;
++  textParams?: Record<string, string>;
++  rawText?: string;
++  widget?: WidgetKind;
++  widgetStatus?: WidgetStatus;
++  summaryKey?: string;
++  summaryParams?: Record<string, string>;
++  expanded?: boolean;
++  expandedMounted?: boolean;
++  revealed?: boolean;
++  typedLength?: number;
++  typingDone?: boolean;
++}
++
++export interface ChatStreamEntry {
++  kind: 'chat';
++  id: string;
++  records: ChatRecord[];
++}
++
++export type StreamEntry = GuideStreamEntry | ChatStreamEntry;
++
++interface UseOnboardingTimelineOptions {
++  translate: (key: string, params?: Record<string, string>) => string;
++  hasLiveChat: Ref<boolean>;
++  scrollContainer: Ref<HTMLElement | undefined>;
++  streamFeed: Ref<HTMLElement | undefined>;
++  composerShell: Ref<HTMLElement | undefined>;
++  onDeactivateFormWidgets?: () => void;
++}
++
++/**
++ * Manages the onboarding conversation timeline, sequential typewriter queue,
++ * collapsible widget lookups, and sticky-bottom auto-scroll behavior.
++ */
++export function useOnboardingTimeline(options: UseOnboardingTimelineOptions) {
++  const { translate, hasLiveChat, scrollContainer, streamFeed, composerShell } = options;
++
++  let entryCounter = 1;
++  const nextEntryId = (prefix: string) => `${prefix}-${++entryCounter}`;
++
++  const activeWidgetId = ref('guide-notice-1');
++  const shouldStickToBottom = ref(true);
++  const isAwayFromBottom = ref(false);
++  const timeline = ref<StreamEntry[]>([
++    {
++      kind: 'guide',
++      id: activeWidgetId.value,
++      role: 'assistant',
++      textKey: 'guide.agentGreeting',
++      widget: 'notice',
++      widgetStatus: 'active',
++    },
++  ]);
++
++  let mounted = true;
++  let activeTypingTimer: number | null = null;
++  let layoutObserver: ResizeObserver | undefined;
++  const typingQueue: string[] = [];
++
++  function shouldAnimateTyping(): boolean {
++    if (typeof window === 'undefined') return false;
++    return !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
++  }
++
++  function resolveEntryText(entry: GuideStreamEntry): string {
++    if (entry.rawText !== undefined) return entry.rawText;
++    if (!entry.textKey) return '';
++    return translate(entry.textKey, entry.textParams);
++  }
++
++  function resolveDisplayedText(entry: GuideStreamEntry): string {
++    const full = resolveEntryText(entry);
++    if (entry.typingDone !== false || entry.typedLength === undefined) return full;
++    return Array.from(full).slice(0, entry.typedLength).join('');
++  }
++
++  function resolveSummaryText(entry: GuideStreamEntry): string {
++    if (!entry.summaryKey) return '';
++    return translate(entry.summaryKey, entry.summaryParams);
++  }
++
++  function handleStreamScroll() {
++    const container = scrollContainer.value;
++    if (!container) return;
++    const distanceToBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
++    shouldStickToBottom.value = distanceToBottom < 72;
++    isAwayFromBottom.value = distanceToBottom > 12;
++  }
++
++  function scrollToBottom(force = false) {
++    void nextTick(() => {
++      const container = scrollContainer.value;
++      if (!container) return;
++      if (force) shouldStickToBottom.value = true;
++      container.scrollTop = container.scrollHeight;
++      isAwayFromBottom.value = false;
++    });
++  }
++
++  function flushTypingQueue() {
++    if (activeTypingTimer !== null && typeof window !== 'undefined') {
++      window.clearTimeout(activeTypingTimer);
++      activeTypingTimer = null;
++    }
++    typingQueue.length = 0;
++    for (const item of timeline.value) {
++      if (item.kind === 'guide') {
++        item.revealed = true;
++        item.typedLength = undefined;
++        item.typingDone = true;
++      }
++    }
++  }
++
++  function runNextQueuedTyping() {
++    if (activeTypingTimer !== null || !typingQueue.length) return;
++    const nextId = typingQueue[0];
++    const entry = timeline.value.find(
++      (item): item is GuideStreamEntry => item.kind === 'guide' && item.id === nextId,
++    );
++    if (!entry) {
++      typingQueue.shift();
++      runNextQueuedTyping();
++      return;
++    }
++    entry.revealed = true;
++    const chars = Array.from(resolveEntryText(entry));
++    if (!shouldAnimateTyping() || !chars.length) {
++      entry.typedLength = undefined;
++      entry.typingDone = true;
++      typingQueue.shift();
++      scrollToBottom(true);
++      runNextQueuedTyping();
++      return;
++    }
++    const budgetMs = entry.role === 'user' ? 240 : 620;
++    const stepMs = Math.max(12, Math.min(26, Math.round(budgetMs / chars.length)));
++    const tick = () => {
++      activeTypingTimer = null;
++      if (!mounted) return;
++      const nextLength = (entry.typedLength ?? 0) + 1;
++      if (nextLength >= chars.length) {
++        entry.typedLength = undefined;
++        entry.typingDone = true;
++        typingQueue.shift();
++        scrollToBottom();
++        if (typingQueue.length) {
++          activeTypingTimer = window.setTimeout(() => {
++            activeTypingTimer = null;
++            runNextQueuedTyping();
++          }, 90);
++        }
++        return;
++      }
++      entry.typedLength = nextLength;
++      scrollToBottom();
++      activeTypingTimer = window.setTimeout(tick, stepMs);
++    };
++    scrollToBottom(true);
++    activeTypingTimer = window.setTimeout(tick, stepMs);
++  }
++
++  function startInitialTyping() {
++    const initial = timeline.value[0];
++    if (initial?.kind === 'guide' && shouldAnimateTyping()) {
++      initial.revealed = true;
++      initial.typedLength = 0;
++      initial.typingDone = false;
++      typingQueue.push(initial.id);
++      runNextQueuedTyping();
++    }
++  }
++
++  function findActiveWidget(kind?: WidgetKind): GuideStreamEntry | undefined {
++    for (let i = timeline.value.length - 1; i >= 0; i--) {
++      const item = timeline.value[i];
++      if (item.kind === 'guide' && item.widget && item.widgetStatus === 'active') {
++        if (!kind || item.widget === kind) return item;
++      }
++    }
++    return undefined;
++  }
++
++  function deactivateActiveFormWidgets(reason: 'skipped' | 'done' = 'skipped') {
++    for (const item of timeline.value) {
++      if (
++        item.kind === 'guide' &&
++        item.widget &&
++        item.widget !== 'welcome' &&
++        item.widgetStatus === 'active'
++      ) {
++        item.widgetStatus = item.widget === 'trial' && hasLiveChat.value ? 'done' : reason;
++        if (!item.summaryKey) {
++          if (item.widget === 'notice') item.summaryKey = 'guide.summaryNoticeDone';
++          else if (item.widget === 'model') item.summaryKey = 'guide.summaryModelSkipped';
++          else if (item.widget === 'trial') {
++            item.summaryKey = hasLiveChat.value
++              ? 'guide.summaryTrialDone'
++              : 'guide.summaryTrialSkipped';
++          } else if (item.widget === 'platform') {
++            item.summaryKey = 'guide.summaryPlatformSkipped';
++          }
++        }
++      }
++    }
++    options.onDeactivateFormWidgets?.();
++  }
++
++  function pushGuideMessage(entry: Omit<GuideStreamEntry, 'kind' | 'id'>, idPrefix = 'guide') {
++    const id = nextEntryId(idPrefix);
++    if (entry.widget && entry.widgetStatus === 'active') {
++      activeWidgetId.value = id;
++    }
++    const animate =
++      shouldAnimateTyping() && (entry.role === 'assistant' || entry.rawText === undefined);
++    const queued = animate && typingQueue.length > 0;
++    timeline.value.push({
++      kind: 'guide',
++      id,
++      ...entry,
++      revealed: !queued,
++      typedLength: animate ? 0 : undefined,
++      typingDone: !animate,
++    });
++    if (animate) {
++      typingQueue.push(id);
++      runNextQueuedTyping();
++    } else {
++      scrollToBottom(true);
++    }
++  }
++
++  function appendLiveChatExchange(userRecord: ChatRecord, botRecord: ChatRecord) {
++    const lastEntry = timeline.value[timeline.value.length - 1];
++    if (lastEntry && lastEntry.kind === 'chat') {
++      lastEntry.records.push(userRecord, botRecord);
++    } else {
++      timeline.value.push({
++        kind: 'chat',
++        id: nextEntryId('chat'),
++        records: [userRecord, botRecord],
++      });
++    }
++    scrollToBottom(true);
++  }
++
++  onMounted(() => {
++    if (typeof ResizeObserver === 'undefined') return;
++    layoutObserver = new ResizeObserver((entries) => {
++      const container = scrollContainer.value;
++      if (!container) return;
++      for (const entry of entries) {
++        if (entry.target === composerShell.value) {
++          const height = Math.ceil(entry.target.getBoundingClientRect().height);
++          container.style.setProperty('--chat-composer-height', `${height}px`);
++        }
++      }
++      if (shouldStickToBottom.value) {
++        container.scrollTop = container.scrollHeight;
++        isAwayFromBottom.value = false;
++      } else {
++        isAwayFromBottom.value =
++          container.scrollHeight - container.scrollTop - container.clientHeight > 12;
++      }
++    });
++    if (streamFeed.value) layoutObserver.observe(streamFeed.value);
++    if (composerShell.value) layoutObserver.observe(composerShell.value);
++  });
++
++  watch(
++    [streamFeed, composerShell],
++    (elements, previousElements) => {
++      if (!layoutObserver) return;
++      for (const element of previousElements) {
++        if (element) layoutObserver.unobserve(element);
++      }
++      for (const element of elements) {
++        if (element) layoutObserver.observe(element);
++      }
++      if (composerShell.value && scrollContainer.value) {
++        const height = Math.ceil(composerShell.value.getBoundingClientRect().height);
++        scrollContainer.value.style.setProperty('--chat-composer-height', `${height}px`);
++      }
++    },
++    { flush: 'post' },
++  );
++
++  onBeforeUnmount(() => {
++    mounted = false;
++    flushTypingQueue();
++    layoutObserver?.disconnect();
++  });
++
++  return {
++    timeline,
++    activeWidgetId,
++    shouldStickToBottom,
++    isAwayFromBottom,
++    resolveEntryText,
++    resolveDisplayedText,
++    resolveSummaryText,
++    handleStreamScroll,
++    scrollToBottom,
++    flushTypingQueue,
++    startInitialTyping,
++    findActiveWidget,
++    deactivateActiveFormWidgets,
++    pushGuideMessage,
++    appendLiveChatExchange,
++  };
++}
+diff --git a/dashboard/src/components/platform/AddNewPlatform.vue b/dashboard/src/components/platform/AddNewPlatform.vue
+index 1fc0d22..ae28512 100644
+--- a/dashboard/src/components/platform/AddNewPlatform.vue
++++ b/dashboard/src/components/platform/AddNewPlatform.vue
+@@ -1,12 +1,13 @@
+ <template>
+-  <v-dialog
+-    v-model="showDialog"
+-    max-width="800px"
+-    max-height="90%"
++  <component
++    :is="embedded ? 'div' : 'v-dialog'"
++    :class="{ 'platform-embedded': embedded }"
++    v-bind="embedded ? {} : { modelValue: showDialog, maxWidth: '800px', maxHeight: '90%' }"
++    @update:model-value="showDialog = $event"
+     @after-enter="prepareData"
+   >
+-    <v-card>
+-      <v-card-title class="text-h3 pa-4 pb-0 pl-6">
++    <component :is="embedded ? 'div' : 'v-card'">
++      <v-card-title v-if="!embedded" class="text-h3 pa-4 pb-0 pl-6">
+         {{
+           updatingMode
+             ? `${tm('dialog.edit')} ${updatingPlatformConfig.id} ${tm(
+@@ -17,18 +18,18 @@
+       </v-card-title>
+       <v-card-text
+         ref="dialogScrollContainer"
+-        class="pa-4 ml-2"
+-        style="overflow-y: auto"
++        :class="embedded ? 'pa-0' : 'pa-4 ml-2'"
++        :style="{ overflowY: embedded ? 'visible' : 'auto' }"
+       >
+         <div class="d-flex align-start" style="width: 100%">
+-          <div>
++          <div v-if="!embedded">
+             <v-icon icon="mdi-numeric-1-circle" class="mr-3"></v-icon>
+           </div>
+-          <div style="flex: 1">
+-            <h3>
++          <div style="flex: 1; min-width: 0">
++            <h3 v-if="!embedded">
+               {{ tm("createDialog.step1Title") }}
+             </h3>
+-            <small style="color: grey">{{
++            <small v-if="!embedded" style="color: grey">{{
+               tm("createDialog.step1Hint")
+             }}</small>
+             <div>
+@@ -40,11 +41,10 @@
+                   item-value="name"
+                   :label="tm('createDialog.platformTypeLabel')"
+                   variant="outlined"
+-                  rounded="md"
+-                  dense
++                  density="compact"
+                   hide-details
+-                  class="mt-6"
+-                  style="max-width: 30%; min-width: 300px"
++                  :class="{ 'mt-6': !embedded }"
++                  :style="embedded ? { width: '100%' } : { maxWidth: '30%', minWidth: '300px' }"
+                 >
+                   <template v-slot:item="{ props: itemProps, item }">
+                     <v-list-item v-bind="itemProps">
+@@ -325,6 +325,7 @@
+               </div>
+               <div v-else>
+                 <v-text-field
++                  v-if="!embedded"
+                   :label="tm('createDialog.platformTypeLabel')"
+                   variant="outlined"
+                   rounded="md"
+@@ -350,13 +351,13 @@
+         </div>
+ 
+         <div class="d-flex align-start mt-6">
+-          <div>
++          <div v-if="!embedded">
+             <v-icon icon="mdi-numeric-2-circle" class="mr-3"></v-icon>
+           </div>
+-          <div style="flex: 1">
++          <div style="flex: 1; min-width: 0">
+             <div class="d-flex align-center justify-space-between">
+               <div>
+-                <div class="d-flex align-center">
++                <div class="d-flex align-center flex-wrap ga-1">
+                   <h3>
+                     {{ tm("createDialog.configFileTitle") }}
+                   </h3>
+@@ -370,10 +371,10 @@
+                     >{{ tm("createDialog.optional") }}</v-chip
+                   >
+                 </div>
+-                <small style="color: grey">{{
++                <small v-if="!embedded" style="color: grey">{{
+                   tm("createDialog.configHint")
+                 }}</small>
+-                <small style="color: grey" v-if="!updatingMode">{{
++                <small style="color: grey" v-if="!updatingMode && !embedded">{{
+                   tm("createDialog.configDefaultHint")
+                 }}</small>
+               </div>
+@@ -404,7 +405,8 @@
+                     </template>
+                   </v-radio>
+                   <div
+-                    class="d-flex align-center ml-10 my-2"
++                    class="d-flex align-center my-2"
++                    :class="embedded ? 'ml-4' : 'ml-10'"
+                     v-if="aBConfigRadioVal === '0'"
+                   >
+                     <v-select
+@@ -415,9 +417,9 @@
+                       :label="tm('createDialog.selectConfigLabel')"
+                       variant="outlined"
+                       rounded="md"
+-                      dense
++                      density="compact"
+                       hide-details
+-                      style="max-width: 30%; min-width: 200px"
++                      :style="embedded ? { width: '100%' } : { maxWidth: '30%', minWidth: '200px' }"
+                     >
+                     </v-select>
+                     <v-btn
+@@ -445,10 +447,11 @@
+                       :label="tm('createDialog.newConfigNameLabel')"
+                       variant="outlined"
+                       rounded="md"
+-                      dense
++                      density="compact"
+                       hide-details
+-                      style="max-width: 30%; min-width: 200px"
+-                      class="ml-10 my-2"
++                      :style="embedded ? { width: '100%' } : { maxWidth: '30%', minWidth: '200px' }"
++                      class="my-2"
++                      :class="embedded ? 'ml-4' : 'ml-10'"
+                     >
+                     </v-text-field>
+                   </div>
+@@ -687,7 +690,7 @@
+         </div>
+       </v-card-text>
+ 
+-      <v-card-actions>
++      <v-card-actions v-if="!embedded">
+         <v-spacer></v-spacer>
+         <v-btn variant="text" @click="closeDialog">{{ tm("dialog.cancel") }}</v-btn>
+         <v-btn
+@@ -709,8 +712,8 @@
+           >{{ tm("dialog.save") }}</v-btn
+         >
+       </v-card-actions>
+-    </v-card>
+-  </v-dialog>
++    </component>
++  </component>
+ 
+   <!-- ID冲突确认对话框 -->
+   <v-dialog v-model="showIdConflictDialog" max-width="450" persistent>
+@@ -789,18 +792,25 @@ import AstrBotCoreConfigWrapper from "@/components/config/AstrBotCoreConfigWrapp
+ import ConfigProfileDrawer from "@/components/config/ConfigProfileDrawer.vue";
+ import PlatformRegistrationAction from "@/components/platform/PlatformRegistrationAction.vue";
+ import UmoSelector from "@/components/shared/UmoSelector.vue";
++import { VCard, VDialog } from "vuetify/components";
+ 
+ export default {
+   name: "AddNewPlatform",
+   components: {
++    VCard,
++    VDialog,
+     AstrBotConfig,
+     AstrBotCoreConfigWrapper,
+     ConfigProfileDrawer,
+     PlatformRegistrationAction,
+     UmoSelector,
+   },
+-  emits: ["update:show", "show-toast", "refresh-config"],
++  emits: ["update:show", "update:busy", "show-toast", "refresh-config"],
+   props: {
++    embedded: {
++      type: Boolean,
++      default: false,
++    },
+     show: {
+       type: Boolean,
+       default: false,
+@@ -850,6 +860,7 @@ export default {
+ 
+       // 平台路由表
+       platformRoutes: [],
++      initialPlatformRoutes: null,
+       isEditingRoutes: false, // 编辑模式开关
+ 
+       // ID冲突确认对话框
+@@ -878,6 +889,10 @@ export default {
+     return { tm };
+   },
+   computed: {
++    routesChanged() {
++      return this.initialPlatformRoutes !== null &&
++        JSON.stringify(this.platformRoutes) !== this.initialPlatformRoutes;
++    },
+     showDialog: {
+       get() {
+         return this.show;
+@@ -1046,7 +1061,13 @@ export default {
+       return "";
+     },
+   },
++  mounted() {
++    if (this.embedded) this.prepareData();
++  },
+   watch: {
++    loading(value) {
++      if (this.embedded) this.$emit("update:busy", value);
++    },
+     selectedPlatformType(newType) {
+       if (newType && this.platformTemplates[newType]) {
+         this.selectedPlatformConfig = JSON.parse(
+@@ -1539,6 +1560,7 @@ export default {
+ 
+     // 获取该平台适配器使用的所有配置文件（新版本：直接操作路由表）
+     async getPlatformConfigs(platformId) {
++      this.initialPlatformRoutes = null;
+       if (!platformId) {
+         this.platformRoutes = [];
+         return;
+@@ -1580,9 +1602,11 @@ export default {
+             configId: "default",
+           });
+         }
++        this.initialPlatformRoutes = JSON.stringify(this.platformRoutes);
+       } catch (err) {
+         console.error("获取平台路由配置失败:", err);
+         this.platformRoutes = [];
++        if (this.embedded) this.showError(err.response?.data?.message || err.message);
+       }
+     },
+ 
+@@ -1774,6 +1798,7 @@ export default {
+       this.getConfigInfoList();
+       this.getConfigForPreview(this.selectedAbConfId);
+       if (
++        !this.embedded &&
+         this.updatingMode &&
+         this.updatingPlatformConfig &&
+         this.updatingPlatformConfig.id
+@@ -1858,4 +1883,40 @@ export default {
+ .registration-platform-id-field {
+   width: 300px;
+ }
++
++.platform-embedded {
++  width: 100%;
++  max-width: 100%;
++  min-width: 0;
++}
++
++.platform-embedded .v-input,
++.platform-embedded .registration-inline,
++.platform-embedded .registration-platform-id-field {
++  min-width: 0 !important;
++  max-width: 100%;
++}
++
++.platform-embedded .registration-inline,
++.platform-embedded .registration-platform-id-field {
++  width: 100%;
++}
++
++.platform-embedded .v-table {
++  max-width: 100%;
++}
++
++.platform-embedded .v-table__wrapper {
++  overflow-x: auto;
++}
++
++@media (max-width: 600px) {
++  .platform-embedded .route-source-cell {
++    min-width: 0;
++  }
++
++  .platform-embedded .route-source-input-row:not(.route-source-input-row--editing) {
++    min-width: 0 !important;
++  }
++}
+ </style>
+diff --git a/dashboard/src/components/shared/ReadmeDialog.vue b/dashboard/src/components/shared/ReadmeDialog.vue
+index 44d7f56..40ee3dc 100644
+--- a/dashboard/src/components/shared/ReadmeDialog.vue
++++ b/dashboard/src/components/shared/ReadmeDialog.vue
+@@ -1,5 +1,6 @@
+ <script setup>
+ import { ref, watch, computed, onUnmounted } from "vue";
++import { VDialog, VCard } from "vuetify/components";
+ import { useTheme } from "vuetify";
+ import MarkdownIt from "markdown-it-ts";
+ import DOMPurify from "dompurify";
+@@ -35,6 +36,7 @@ const ICONS = {
+ };
+ 
+ const props = defineProps({
++  embedded: { type: Boolean, default: false },
+   show: { type: Boolean, default: false },
+   pluginName: { type: String, default: "" },
+   repoUrl: { type: String, default: null },
+@@ -335,7 +337,7 @@ async function fetchContent() {
+ }
+ 
+ watch(
+-  [() => props.show, () => props.pluginName, () => props.mode],
++  [() => props.show, () => props.pluginName, () => props.mode, () => props.mode === "first-notice" ? locale.value : null],
+   ([show, name]) => {
+     if (!show) return;
+     if (requiresPluginName.value && !name) return;
+@@ -366,7 +368,8 @@ async function handleContainerClick(event) {
+   const targetId = rawHref ? decodeURIComponent(rawHref.slice(1)) : "";
+   if (!targetId) return;
+ 
+-  const target = scrollContainer.value?.querySelector(
++  const container = scrollContainer.value?.$el || scrollContainer.value;
++  const target = container?.querySelector(
+     `#${CSS.escape(targetId)}`,
+   );
+   if (!target) return;
+@@ -409,15 +412,16 @@ const showActionArea = computed(() => {
+ </script>
+ 
+ <template>
+-  <v-dialog v-model="_show" width="800">
+-    <v-card>
+-      <v-card-title class="text-h3 pa-4 pb-0 pl-6 d-flex justify-space-between align-center">
++  <component :is="embedded ? 'section' : VDialog" v-bind="embedded ? {} : { modelValue: _show, width: 800 }"
++    @update:model-value="_show = $event">
++    <component :is="embedded ? 'div' : VCard">
++      <v-card-title v-if="!embedded" class="text-h3 pa-4 pb-0 pl-6 d-flex justify-space-between align-center">
+         <span>{{ modeConfig.title }}</span>
+         <v-btn icon @click="_show = false" variant="text">
+           <v-icon>mdi-close</v-icon>
+         </v-btn>
+       </v-card-title>
+-      <v-card-text ref="scrollContainer" style="overflow-y: auto">
++      <v-card-text ref="scrollContainer" :class="{ 'pa-0': embedded }" :style="{ overflowY: embedded ? 'visible' : 'auto' }">
+         <div v-if="showActionArea" class="d-flex justify-space-between mb-4">
+           <v-btn
+             v-if="modeConfig.showGithubButton && repoUrl"
+@@ -474,6 +478,9 @@ const showActionArea = computed(() => {
+           <p class="text-body-2 text-center text-medium-emphasis">
+             {{ error }}
+           </p>
++          <v-btn v-if="embedded" variant="text" prepend-icon="mdi-refresh" class="mt-3" @click="fetchContent">
++            {{ t("core.common.readme.buttons.refresh") }}
++          </v-btn>
+         </div>
+ 
+         <div
+@@ -492,14 +499,14 @@ const showActionArea = computed(() => {
+           </p>
+         </div>
+       </v-card-text>
+-      <v-card-actions>
++      <v-card-actions v-if="!embedded">
+         <v-spacer></v-spacer>
+         <v-btn color="primary" variant="tonal" @click="_show = false">
+           {{ t("core.common.close") }}
+         </v-btn>
+       </v-card-actions>
+-    </v-card>
+-  </v-dialog>
++    </component>
++  </component>
+ </template>
+ 
+ <style scoped>
+diff --git a/dashboard/src/i18n/locales/en-US/features/settings.json b/dashboard/src/i18n/locales/en-US/features/settings.json
+index 601e3ad..b3386bc 100644
+--- a/dashboard/src/i18n/locales/en-US/features/settings.json
++++ b/dashboard/src/i18n/locales/en-US/features/settings.json
+@@ -1,4 +1,10 @@
+ {
++  "desktopHome": {
++    "title": "Open on startup",
++    "chat": "ChatUI (personal chat)",
++    "bot": "Bot console (bot management)",
++    "saveError": "Could not save the startup preference. Try again."
++  },
+   "page": {
+     "title": "Settings"
+   },
+@@ -128,6 +134,11 @@
+   },
+   "system": {
+     "title": "System",
++    "onboarding": {
++      "title": "First-run setup",
++      "subtitle": "Revisit models, test ChatUI, and configure messaging platforms without resetting existing settings.",
++      "button": "Reopen setup"
++    },
+     "restart": {
+       "title": "Restart",
+       "subtitle": "Restart AstrBot",
+diff --git a/dashboard/src/i18n/locales/en-US/features/welcome.json b/dashboard/src/i18n/locales/en-US/features/welcome.json
+index 699041f..684dc52 100644
+--- a/dashboard/src/i18n/locales/en-US/features/welcome.json
++++ b/dashboard/src/i18n/locales/en-US/features/welcome.json
+@@ -85,5 +85,72 @@
+     "hoursMinutes": "{hours}h {minutes}m",
+     "scope": "Uptime measures the AstrBot process. CPU and memory show host usage; disk shows the filesystem containing the AstrBot data directory.",
+     "unavailable": "Resource usage is unavailable. Refresh the page to try again."
++  },
++  "guide": {
++    "title": "Getting Started",
++    "notice": "Before we begin",
++    "modelTitle": "Configure an AI model",
++    "trialTitle": "Try your model",
++    "trialHint": "Click a starter prompt below or send any message in the input box to test live responses from your model.",
++    "platform": "Connect a messaging platform",
++    "welcomeTitle": "Welcome to AstrBot",
++    "welcomeHint": "You have completed the setup guide.",
++    "start": "Get started",
++    "enterChat": "Open ChatUI",
++    "skipAll": "Skip setup",
++    "confirmContinue": "I understand, continue",
++    "skipStep": "Skip",
++    "saveContinue": "Save & continue",
++    "edit": "Edit",
++    "configure": "Configure",
++    "view": "View",
++    "collapse": "Hide",
++    "retry": "Retry",
++    "statusConfirm": "Needs confirmation",
++    "statusPending": "Waiting for input",
++    "provider": "Model provider",
++    "model": "Model name",
++    "fetchModels": "Fetch models",
++    "testConnection": "Test connection",
++    "testSuccess": "Connection succeeded. Model is ready.",
++    "testFailed": "Model connection test failed. Check your settings and try again.",
++    "toggleKey": "Show or hide API key",
++    "modelPending": "No chat model configured",
++    "adapter": "Platform adapter",
++    "newAdapter": "Add a new adapter",
++    "adapterSaveFailed": "Failed to save adapter settings",
++    "adapterSkipHint": "You can still use ChatUI without setting up an adapter.",
++    "agentGreeting": "Hello, welcome to AstrBot. I will guide you through initial setup right in this conversation—please review the usage notice to begin.",
++    "agentAskModel": "Next, configure an AI model. Once saved, you can chat with me directly in this conversation to verify the connection.",
++    "agentModelReady": "Model {model} is ready. Send a message below to test responses, or continue to connect a messaging platform.",
++    "agentModelUpdated": "Model updated to {model}. You can keep chatting below to test it.",
++    "agentAskPlatform": "You can connect AstrBot to messaging platforms such as QQ, Lark, or Telegram. If you only want Web ChatUI for now, feel free to skip.",
++    "agentAskPlatformAfterModelSkip": "Model setup skipped (model trial unlocks once a model is configured—you can click Configure above anytime). Next, you can connect a messaging platform such as QQ, Lark, or Telegram, or skip for now to use Web ChatUI.",
++    "agentAllDone": "Initial setup is complete! Select a button below to start using AstrBot.",
++    "agentHintNotice": "Please confirm the usage notice in the card above, or choose Skip setup.",
++    "agentHintModel": "No AI model is configured yet. Choose a provider and save a model in the card above, or skip this step.",
++    "agentChatFailed": "Failed to send the message. Please check your model settings or network connection and try again.",
++    "userConfirmedNotice": "I have reviewed the usage notice. Let's continue.",
++    "userConfiguredModel": "Configured model {model}.",
++    "userSkippedModel": "Skip model setup for now.",
++    "userOpenPlatform": "Continue to connect a messaging platform.",
++    "userConfiguredPlatform": "Connected messaging platform {platform}.",
++    "userSkippedPlatform": "Skip platform setup for now and use ChatUI.",
++    "userReopenModel": "I want to update the AI model configuration.",
++    "userReopenPlatform": "I want to update the messaging platform configuration.",
++    "summaryNoticeDone": "Usage notice confirmed",
++    "summaryModelDone": "Default model: {model}",
++    "summaryModelSkipped": "AI model setup skipped",
++    "summaryTrialDone": "Model trial completed",
++    "summaryTrialSkipped": "Model trial skipped",
++    "summaryPlatformDone": "Configured platform: {platform}",
++    "summaryPlatformSkipped": "Platform setup skipped (ChatUI ready)",
++    "starterIntro": "Hi, introduce yourself",
++    "starterTest": "Send a short Markdown test reply",
++    "continuePlatform": "Connect platform",
++    "changeModel": "Change model",
++    "placeholderSetup": "Type \"continue\" or \"skip\", or complete the card above...",
++    "placeholderChat": "Send a message to test the model, or type \"next\" to continue...",
++    "placeholderDone": "Keep chatting below, or click Get started..."
+   }
+ }
+diff --git a/dashboard/src/i18n/locales/ja-JP/features/settings.json b/dashboard/src/i18n/locales/ja-JP/features/settings.json
+index 34491f0..fa5c4ef 100644
+--- a/dashboard/src/i18n/locales/ja-JP/features/settings.json
++++ b/dashboard/src/i18n/locales/ja-JP/features/settings.json
+@@ -1,4 +1,10 @@
+ {
++  "desktopHome": {
++    "title": "起動時に開く画面",
++    "chat": "ChatUI（個人チャット）",
++    "bot": "Bot コンソール（Bot 管理）",
++    "saveError": "起動設定を保存できませんでした。もう一度お試しください。"
++  },
+   "page": {
+     "title": "設定"
+   },
+@@ -128,6 +134,11 @@
+   },
+   "system": {
+     "title": "システム",
++    "onboarding": {
++      "title": "初回セットアップ",
++      "subtitle": "既存の設定を保持したまま、モデルの再設定、ChatUI のテスト、メッセージプラットフォームの設定を行います。",
++      "button": "セットアップを再開"
++    },
+     "restart": {
+       "title": "再起動",
+       "subtitle": "AstrBot を再起動",
+diff --git a/dashboard/src/i18n/locales/ja-JP/features/welcome.json b/dashboard/src/i18n/locales/ja-JP/features/welcome.json
+index f17dcbb..fef32bc 100644
+--- a/dashboard/src/i18n/locales/ja-JP/features/welcome.json
++++ b/dashboard/src/i18n/locales/ja-JP/features/welcome.json
+@@ -85,5 +85,72 @@
+     "hoursMinutes": "{hours}時間 {minutes}分",
+     "scope": "稼働時間は AstrBot プロセスの起動からの時間です。CPU とメモリはホスト全体、ディスクはデータディレクトリのあるファイルシステムの使用量です。",
+     "unavailable": "リソース使用量を取得できません。ページを更新してください。"
++  },
++  "guide": {
++    "title": "初期設定ガイド",
++    "notice": "はじめに",
++    "modelTitle": "AI モデルを設定",
++    "trialTitle": "モデルを試す",
++    "trialHint": "下のサンプル質問をクリックするか、下の入力欄からメッセージを送ってモデルの応答を試してください。",
++    "platform": "メッセージングプラットフォームに接続",
++    "welcomeTitle": "AstrBot へようこそ",
++    "welcomeHint": "初期設定ガイドが完了しました。",
++    "start": "利用を開始",
++    "enterChat": "ChatUI を開く",
++    "skipAll": "セットアップをスキップ",
++    "confirmContinue": "確認して次へ",
++    "skipStep": "スキップ",
++    "saveContinue": "保存して次へ",
++    "edit": "変更",
++    "configure": "設定する",
++    "view": "表示",
++    "collapse": "閉じる",
++    "retry": "再試行",
++    "statusConfirm": "確認待ち",
++    "statusPending": "入力待ち",
++    "provider": "モデルプロバイダー",
++    "model": "モデル名",
++    "fetchModels": "モデルを取得",
++    "testConnection": "接続をテスト",
++    "testSuccess": "接続に成功しました。モデルは正常に応答しています。",
++    "testFailed": "モデルの接続テストに失敗しました。設定を確認して再試行してください。",
++    "toggleKey": "API キーを表示・非表示",
++    "modelPending": "会話モデルが未設定です",
++    "adapter": "プラットフォームアダプター",
++    "newAdapter": "アダプターを追加",
++    "adapterSaveFailed": "アダプター設定の保存に失敗しました",
++    "adapterSkipHint": "アダプターの設定をスキップしても、ChatUI は利用できます。",
++    "agentGreeting": "こんにちは、AstrBot へようこそ。この会話で初期設定を進めましょう。まずは利用上の注意を確認してください。",
++    "agentAskModel": "次に AI モデルを設定します。保存すると、このまま会話して接続と応答をテストできます。",
++    "agentModelReady": "モデル {model} の準備ができました。下からメッセージを送って応答を試すか、プラットフォーム接続へ進んでください。",
++    "agentModelUpdated": "モデルを {model} に更新しました。下からそのままテスト会話できます。",
++    "agentAskPlatform": "QQ・Lark・Telegram などのメッセージングプラットフォームに接続できます。当面は Web ChatUI のみを使う場合はスキップできます。",
++    "agentAskPlatformAfterModelSkip": "モデル設定をスキップしました（モデルのテストは設定後に利用できます。上の「設定する」からいつでも追加可能です）。次に QQ・Lark・Telegram などのプラットフォームに接続するか、Web ChatUI のみを使う場合はスキップしてください。",
++    "agentAllDone": "基本設定が完了しました！下のボタンから AstrBot を使い始められます。",
++    "agentHintNotice": "上の「はじめに」カードで利用上の注意を確認するか、「セットアップをスキップ」を選択してください。",
++    "agentHintModel": "まだ AI モデルが設定されていません。上のカードでプロバイダーとモデルを保存するか、このステップをスキップしてください。",
++    "agentChatFailed": "メッセージの送信に失敗しました。モデル設定やネットワーク接続を確認して再試行してください。",
++    "userConfirmedNotice": "利用上の注意を確認しました。設定を続けます。",
++    "userConfiguredModel": "モデル {model} を設定しました。",
++    "userSkippedModel": "モデル設定をスキップします。",
++    "userOpenPlatform": "メッセージングプラットフォームの接続へ進みます。",
++    "userConfiguredPlatform": "プラットフォーム {platform} を接続しました。",
++    "userSkippedPlatform": "プラットフォーム設定をスキップして ChatUI を使います。",
++    "userReopenModel": "AI モデル設定を変更します。",
++    "userReopenPlatform": "プラットフォーム設定を変更します。",
++    "summaryNoticeDone": "利用上の注意を確認済み",
++    "summaryModelDone": "既定モデル：{model}",
++    "summaryModelSkipped": "AI モデル設定をスキップ済み",
++    "summaryTrialDone": "モデルのテスト完了",
++    "summaryTrialSkipped": "モデルのテストをスキップ",
++    "summaryPlatformDone": "設定済みプラットフォーム：{platform}",
++    "summaryPlatformSkipped": "プラットフォーム接続をスキップ（ChatUI 利用可）",
++    "starterIntro": "こんにちは、自己紹介してください",
++    "starterTest": "短い Markdown のテスト返信を送ってください",
++    "continuePlatform": "プラットフォームに接続",
++    "changeModel": "モデルを変更",
++    "placeholderSetup": "「続行」または「スキップ」と入力するか、上のカードを操作してください...",
++    "placeholderChat": "メッセージを送ってモデルを試すか、「次へ」と入力して進んでください...",
++    "placeholderDone": "このまま会話を続けるか、「利用を開始」をクリックしてください..."
+   }
+ }
+diff --git a/dashboard/src/i18n/locales/ru-RU/features/provider.json b/dashboard/src/i18n/locales/ru-RU/features/provider.json
+index 0345046..7646609 100644
+--- a/dashboard/src/i18n/locales/ru-RU/features/provider.json
++++ b/dashboard/src/i18n/locales/ru-RU/features/provider.json
+@@ -146,7 +146,7 @@
+         "advancedConfig": "Расширенные настройки...",
+         "fields": {
+             "name": "Имя",
+-            "apiKey": "Base URL",
++            "apiKey": "API Key",
+             "baseUrl": "Base URL"
+         },
+         "hints": {
+diff --git a/dashboard/src/i18n/locales/ru-RU/features/settings.json b/dashboard/src/i18n/locales/ru-RU/features/settings.json
+index 61a5421..34223d9 100644
+--- a/dashboard/src/i18n/locales/ru-RU/features/settings.json
++++ b/dashboard/src/i18n/locales/ru-RU/features/settings.json
+@@ -1,4 +1,10 @@
+ {
++  "desktopHome": {
++    "title": "Открывать при запуске",
++    "chat": "ChatUI (личный чат)",
++    "bot": "Консоль ботов (управление)",
++    "saveError": "Не удалось сохранить настройку запуска. Попробуйте ещё раз."
++  },
+     "page": {
+         "title": "Настройки"
+     },
+@@ -128,6 +134,11 @@
+     },
+     "system": {
+         "title": "Система",
++        "onboarding": {
++            "title": "Первоначальная настройка",
++            "subtitle": "Повторная настройка моделей и платформ, проверка ChatUI без сброса существующих настроек.",
++            "button": "Открыть настройку"
++        },
+         "restart": {
+             "title": "Перезапуск",
+             "subtitle": "Выполнить мягкий перезапуск AstrBot",
+diff --git a/dashboard/src/i18n/locales/ru-RU/features/welcome.json b/dashboard/src/i18n/locales/ru-RU/features/welcome.json
+index cde4a57..ae4d944 100644
+--- a/dashboard/src/i18n/locales/ru-RU/features/welcome.json
++++ b/dashboard/src/i18n/locales/ru-RU/features/welcome.json
+@@ -1,4 +1,4 @@
+-﻿{
++{
+   "greeting": {
+     "morning": "Доброе утро",
+     "afternoon": "Добрый день",
+@@ -85,5 +85,72 @@
+     "hoursMinutes": "{hours} ч {minutes} мин",
+     "scope": "Время работы относится к процессу AstrBot. CPU и память показывают нагрузку хоста, диск — использование раздела с данными AstrBot.",
+     "unavailable": "Данные о ресурсах недоступны. Обновите страницу."
++  },
++  "guide": {
++    "title": "Начальная настройка",
++    "notice": "Перед началом",
++    "modelTitle": "Настройка модели ИИ",
++    "trialTitle": "Проверка модели",
++    "trialHint": "Нажмите на один из примеров ниже или введите сообщение в поле ввода, чтобы проверить ответы модели.",
++    "platform": "Подключение платформы обмена сообщениями",
++    "welcomeTitle": "Добро пожаловать в AstrBot",
++    "welcomeHint": "Мастер первоначальной настройки завершён.",
++    "start": "Начать работу",
++    "enterChat": "Открыть ChatUI",
++    "skipAll": "Пропустить настройку",
++    "confirmContinue": "Подтвердить и продолжить",
++    "skipStep": "Пропустить",
++    "saveContinue": "Сохранить и далее",
++    "edit": "Изменить",
++    "configure": "Настроить",
++    "view": "Показать",
++    "collapse": "Свернуть",
++    "retry": "Повторить",
++    "statusConfirm": "Требуется подтверждение",
++    "statusPending": "Ожидает ввода",
++    "provider": "Провайдер модели",
++    "model": "Название модели",
++    "fetchModels": "Получить модели",
++    "testConnection": "Проверить",
++    "testSuccess": "Подключение успешно, модель отвечает корректно.",
++    "testFailed": "Не удалось проверить модель. Проверьте настройки и повторите попытку.",
++    "toggleKey": "Показать или скрыть API Key",
++    "modelPending": "Модель чата не настроена",
++    "adapter": "Адаптер платформы",
++    "newAdapter": "Добавить адаптер",
++    "adapterSaveFailed": "Не удалось сохранить настройки адаптера",
++    "adapterSkipHint": "ChatUI можно использовать и без настройки адаптера.",
++    "agentGreeting": "Здравствуйте и добро пожаловать в AstrBot. Я помогу пройти первоначальную настройку прямо в этом диалоге — сначала ознакомьтесь с условиями использования.",
++    "agentAskModel": "Теперь настройте модель ИИ. После сохранения вы сможете сразу написать мне здесь и проверить работу модели.",
++    "agentModelReady": "Модель {model} готова. Отправьте сообщение ниже для проверки или перейдите к подключению платформы.",
++    "agentModelUpdated": "Модель обновлена до {model}. Вы можете продолжить проверку в чате ниже.",
++    "agentAskPlatform": "Вы можете подключить AstrBot к платформам обмена сообщениями (QQ, Lark, Telegram и др.). Если пока достаточно Web ChatUI, пропустите этот шаг.",
++    "agentAskPlatformAfterModelSkip": "Настройка модели пропущена (проверка модели откроется после настройки — вы всегда можете нажать «Настроить» выше). Далее можно подключить платформу (QQ, Lark, Telegram и др.) или пропустить этот шаг и использовать Web ChatUI.",
++    "agentAllDone": "Базовая настройка завершена! Нажмите кнопку ниже, чтобы начать работу с AstrBot.",
++    "agentHintNotice": "Подтвердите условия использования в карточке выше или нажмите «Пропустить настройку».",
++    "agentHintModel": "Модель ИИ ещё не настроена. Выберите провайдера и сохраните модель в карточке выше либо пропустите этот шаг.",
++    "agentChatFailed": "Не удалось отправить сообщение. Проверьте настройки модели или сетевое подключение и попробуйте снова.",
++    "userConfirmedNotice": "Я ознакомился с условиями использования, продолжаем.",
++    "userConfiguredModel": "Настроена модель {model}.",
++    "userSkippedModel": "Пока пропустить настройку модели.",
++    "userOpenPlatform": "Перейти к подключению платформы.",
++    "userConfiguredPlatform": "Подключена платформа {platform}.",
++    "userSkippedPlatform": "Пропустить подключение платформы и использовать ChatUI.",
++    "userReopenModel": "Хочу изменить настройки модели ИИ.",
++    "userReopenPlatform": "Хочу изменить настройки платформы.",
++    "summaryNoticeDone": "Условия использования подтверждены",
++    "summaryModelDone": "Модель по умолчанию: {model}",
++    "summaryModelSkipped": "Настройка модели ИИ пропущена",
++    "summaryTrialDone": "Проверка модели завершена",
++    "summaryTrialSkipped": "Проверка модели пропущена",
++    "summaryPlatformDone": "Настроена платформа: {platform}",
++    "summaryPlatformSkipped": "Подключение платформы пропущено (ChatUI доступен)",
++    "starterIntro": "Привет, представься",
++    "starterTest": "Отправь короткое тестовое сообщение в Markdown",
++    "continuePlatform": "Подключить платформу",
++    "changeModel": "Сменить модель",
++    "placeholderSetup": "Введите «далее» или «пропустить» либо заполните карточку выше...",
++    "placeholderChat": "Напишите сообщение для проверки модели или введите «далее»...",
++    "placeholderDone": "Продолжите диалог ниже или нажмите «Начать работу»..."
+   }
+ }
+diff --git a/dashboard/src/i18n/locales/zh-CN/features/settings.json b/dashboard/src/i18n/locales/zh-CN/features/settings.json
+index 17487e7..6dce3e9 100644
+--- a/dashboard/src/i18n/locales/zh-CN/features/settings.json
++++ b/dashboard/src/i18n/locales/zh-CN/features/settings.json
+@@ -1,4 +1,10 @@
+ {
++  "desktopHome": {
++    "title": "启动时打开",
++    "chat": "ChatUI（个人对话）",
++    "bot": "Bot 控制台（机器人管理）",
++    "saveError": "保存启动偏好失败，请重试。"
++  },
+   "page": {
+     "title": "设置"
+   },
+@@ -128,6 +134,11 @@
+   },
+   "system": {
+     "title": "系统",
++    "onboarding": {
++      "title": "首次使用引导",
++      "subtitle": "重新配置模型和消息平台，并通过 ChatUI 试聊。现有配置会保留。",
++      "button": "重新进入首次引导"
++    },
+     "restart": {
+       "title": "重启",
+       "subtitle": "重启 AstrBot",
+diff --git a/dashboard/src/i18n/locales/zh-CN/features/welcome.json b/dashboard/src/i18n/locales/zh-CN/features/welcome.json
+index 9f21e33..4f2dc1f 100644
+--- a/dashboard/src/i18n/locales/zh-CN/features/welcome.json
++++ b/dashboard/src/i18n/locales/zh-CN/features/welcome.json
+@@ -85,5 +85,72 @@
+     "hoursMinutes": "{hours} 小时 {minutes} 分钟",
+     "scope": "运行时长为 AstrBot 进程运行时间；CPU 和内存为服务器用量，磁盘为 AstrBot 数据目录所在分区的用量。",
+     "unavailable": "暂时无法获取资源用量，请刷新页面重试。"
++  },
++  "guide": {
++    "title": "首次使用引导",
++    "notice": "开始之前",
++    "modelTitle": "配置 AI 模型",
++    "trialTitle": "试用模型",
++    "trialHint": "点击下方示例问题，或直接在底部输入框发送任意消息，实时体验刚配置的模型回复。",
++    "platform": "连接消息平台",
++    "welcomeTitle": "欢迎使用 AstrBot",
++    "welcomeHint": "首次使用引导已完成。",
++    "start": "开始使用",
++    "enterChat": "进入 ChatUI",
++    "skipAll": "跳过引导",
++    "confirmContinue": "我已阅读，继续",
++    "skipStep": "跳过此步",
++    "saveContinue": "保存并继续",
++    "edit": "修改",
++    "configure": "去配置",
++    "view": "查看",
++    "collapse": "收起",
++    "retry": "重试",
++    "statusConfirm": "待确认",
++    "statusPending": "等待输入",
++    "provider": "模型提供商",
++    "model": "模型名称",
++    "fetchModels": "获取模型",
++    "testConnection": "测试连接",
++    "testSuccess": "连接成功，模型响应正常。",
++    "testFailed": "模型连接测试失败，请检查配置后重试。",
++    "toggleKey": "显示或隐藏密钥",
++    "modelPending": "尚未配置对话模型",
++    "adapter": "平台适配器",
++    "newAdapter": "新增适配器",
++    "adapterSaveFailed": "保存适配器配置失败",
++    "adapterSkipHint": "跳过适配器设置后，仍可使用 ChatUI。",
++    "agentGreeting": "你好，欢迎使用 AstrBot。我会通过对话带你完成基础配置——开始之前，请先确认使用须知。",
++    "agentAskModel": "接下来请配置一个 AI 模型。保存后，你就可以直接在这条对话里和我聊天测试。",
++    "agentModelReady": "模型 {model} 已就绪。你可以直接在下方发消息测试回复效果，或者继续连接消息平台。",
++    "agentModelUpdated": "模型已更新为 {model}，可以继续在下方发消息测试。",
++    "agentAskPlatform": "接下来可以把 AstrBot 连接到 QQ、飞书、Telegram 等消息平台；如果暂时只使用 Web ChatUI，可以直接跳过。",
++    "agentAskPlatformAfterModelSkip": "已跳过模型配置（模型试用将在配置模型后解锁，随时可点击上方「去配置」补配）。接下来可以按需连接 QQ、飞书、Telegram 等消息平台，如果暂时只使用 Web ChatUI 也可以直接跳过。",
++    "agentAllDone": "基础配置已全部完成！你可以点击下方按钮开始使用 AstrBot。",
++    "agentHintNotice": "请先在上方「开始之前」卡片中确认使用须知，或点击「跳过引导」。",
++    "agentHintModel": "当前尚未配置 AI 模型，请先在上方卡片中选择提供商并保存模型；完成后就可以直接在这里对话。",
++    "agentChatFailed": "发送消息失败，请检查模型配置或网络连接后重试。",
++    "userConfirmedNotice": "我已阅读使用须知，继续配置。",
++    "userConfiguredModel": "已配置模型 {model}。",
++    "userSkippedModel": "先跳过模型配置。",
++    "userOpenPlatform": "继续连接消息平台。",
++    "userConfiguredPlatform": "已连接消息平台 {platform}。",
++    "userSkippedPlatform": "先跳过平台配置，直接使用 ChatUI。",
++    "userReopenModel": "我想修改 AI 模型配置。",
++    "userReopenPlatform": "我想修改消息平台配置。",
++    "summaryNoticeDone": "已确认使用须知",
++    "summaryModelDone": "默认模型：{model}",
++    "summaryModelSkipped": "已跳过 AI 模型配置",
++    "summaryTrialDone": "已完成模型试用",
++    "summaryTrialSkipped": "已跳过模型试用",
++    "summaryPlatformDone": "已配置平台：{platform}",
++    "summaryPlatformSkipped": "已跳过平台连接（可使用 ChatUI）",
++    "starterIntro": "你好，介绍一下你自己",
++    "starterTest": "发一段简短的 Markdown 测试消息",
++    "continuePlatform": "连接消息平台",
++    "changeModel": "修改模型",
++    "placeholderSetup": "输入「继续」或「跳过」，或在上方卡片直接操作...",
++    "placeholderChat": "发条消息测试模型，或输入「下一步」连接消息平台...",
++    "placeholderDone": "继续在下方聊两句，或点击「开始使用」..."
+   }
+ }
+diff --git a/dashboard/src/layouts/full/FullLayout.vue b/dashboard/src/layouts/full/FullLayout.vue
+index 0350287..a531fbd 100644
+--- a/dashboard/src/layouts/full/FullLayout.vue
++++ b/dashboard/src/layouts/full/FullLayout.vue
+@@ -25,6 +25,7 @@ const routerLoadingStore = useRouterLoadingStore();
+ const isCurrentChatRoute = computed(
+   () => route.path === "/chat" || route.path.startsWith("/chat/"),
+ );
++const isOnboardingRoute = computed(() => route.path === "/chat/onboarding");
+ const isPluginViewRoute = computed(
+   () => route.path.startsWith("/plugin-view/") || route.path.startsWith("/plugin-page/"),
+ );
+@@ -45,7 +46,9 @@ const shouldMountChat = ref(isCurrentChatRoute.value);
+ 
+ const { smAndDown } = useDisplay();
+ const showSidebar = computed(
+-  () => !isCurrentChatRoute.value || (customizer.chatNavigationInSidebar && !smAndDown.value),
++  () =>
++    !isCurrentChatRoute.value ||
++    (!isOnboardingRoute.value && customizer.chatNavigationInSidebar && !smAndDown.value),
+ );
+ 
+ const hasFirstNotice = ref(false);
+@@ -67,7 +70,7 @@ watch(
+ );
+ 
+ const maybeShowFirstNotice = async () => {
+-  if (localStorage.getItem(FIRST_NOTICE_SEEN_KEY) === "1") {
++  if (isOnboardingRoute.value || localStorage.getItem(FIRST_NOTICE_SEEN_KEY) === "1") {
+     return;
+   }
+ 
+@@ -143,6 +146,7 @@ onMounted(() => {
+           class="page-wrapper"
+           :class="{
+             'chat-mode-container': isCurrentChatRoute,
++            'onboarding-mode-container': isOnboardingRoute,
+             'viewport-locked-container':
+               isProviderPageRoute || isPlatformPageRoute,
+             'fullscreen-container': isFullScreenRoute,
+@@ -240,6 +244,11 @@ onMounted(() => {
+   border-radius: 16px;
+ }
+ 
++:global(.page-wrapper.onboarding-mode-container) {
++  width: calc(100% - 2 * var(--astrbot-content-gap));
++  margin: 0 auto;
++}
++
+ /* Let the content fill the available width on small screens. */
+ @media (max-width: 959.98px) {
+   :global(.page-wrapper) {
+diff --git a/dashboard/src/layouts/full/vertical-header/VerticalHeader.vue b/dashboard/src/layouts/full/vertical-header/VerticalHeader.vue
+index 200fffd..926eb5d 100644
+--- a/dashboard/src/layouts/full/vertical-header/VerticalHeader.vue
++++ b/dashboard/src/layouts/full/vertical-header/VerticalHeader.vue
+@@ -147,16 +147,18 @@ const hasAvailableUpdate = computed(
+ const isChatPath = computed(
+   () => route.path === "/chat" || route.path.startsWith("/chat/"),
+ );
++const isOnboardingPath = computed(() => route.path === "/chat/onboarding");
+ const isDarkTheme = computed(
+   () => theme.global.current.value.dark || customizer.uiTheme.includes("Dark"),
+ );
+ const chatHeaderStyle = computed(() => {
+   if (!isChatPath.value) return undefined;
+-  const sidebarWidth = smAndDown.value
+-    ? 0
+-    : customizer.chatSidebarCollapsed
+-      ? 56
+-      : 245;
++  const sidebarWidth =
++    smAndDown.value || isOnboardingPath.value
++      ? 0
++      : customizer.chatSidebarCollapsed
++        ? 56
++        : 245;
+   return {
+     // The chat toolbar is window chrome, so it must paint the full window. The
+     // sidebar width remains available to contextual content through this CSS
+@@ -164,7 +166,14 @@ const chatHeaderStyle = computed(() => {
+     // window material in the top-left corner.
+     left: "0px",
+     width: "100%",
+-    "--astrbot-chat-sidebar-width": `${sidebarWidth + (!smAndDown.value && customizer.chatNavigationInSidebar ? 56 : 0)}px`,
++    "--astrbot-chat-sidebar-width": `${
++      sidebarWidth +
++      (!smAndDown.value &&
++      !isOnboardingPath.value &&
++      customizer.chatNavigationInSidebar
++        ? 56
++        : 0)
++    }px`,
+     "--astrbot-workbench-preferred-width": chatHeader.workbenchWidth ? `${chatHeader.workbenchWidth}px` : undefined,
+   };
+ });
+@@ -954,7 +963,7 @@ onMounted(() => {
+       // 保存 chat ID
+       const parts = route.fullPath.split("/");
+       const sessionId = parts[2];
+-      if (sessionId) {
++      if (sessionId && sessionId !== "onboarding") {
+         sessionStorage.setItem(LAST_CHAT_ROUTE_KEY, sessionId);
+         console.log("Initial save chat ID:", sessionId);
+       }
+@@ -997,7 +1006,7 @@ watch(
+         const parts = newPath.split("/");
+         const sessionId = parts[2];
+ 
+-        if (sessionId) {
++        if (sessionId && sessionId !== "onboarding") {
+           sessionStorage.setItem(LAST_CHAT_ROUTE_KEY, sessionId);
+         }
+       }
+@@ -1096,7 +1105,7 @@ onMounted(async () => {
+   >
+     <!-- Mobile: open the navigation drawer (sidebars become temporary overlays). -->
+     <v-btn
+-      v-if="$vuetify.display.smAndDown"
++      v-if="$vuetify.display.smAndDown && !isOnboardingPath"
+       class="header-menu-btn"
+       :class="{ 'header-menu-btn--browser': !isDesktopReleaseMode }"
+       icon
+@@ -1155,9 +1164,9 @@ onMounted(async () => {
+         </v-icon>
+       </v-btn>
+ 
+-      <!-- Bot/Chat mode switch - single button, hidden in chat mobile menu -->
++      <!-- Bot/Chat mode switch - single button, hidden in chat mobile menu and onboarding -->
+       <v-btn
+-        v-if="!customizer.chatNavigationInSidebar && (!isChatPath || !$vuetify.display.smAndDown)"
++        v-if="!isOnboardingPath && !customizer.chatNavigationInSidebar && (!isChatPath || !$vuetify.display.smAndDown)"
+         class="mode-switch-btn"
+         :class="{ 'mr-4 hidden-xs': !isChatPath }"
+         variant="text"
+@@ -1198,6 +1207,7 @@ onMounted(async () => {
+         <!-- Bot/Chat 模式切换 - 仅在手机端显示 -->
+         <template
+           v-if="
++            !isOnboardingPath &&
+             !customizer.chatNavigationInSidebar && (
+               (isChatPath && $vuetify.display.smAndDown) ||
+               (!isChatPath && $vuetify.display.xs)
+diff --git a/dashboard/src/router/AuthRoutes.ts b/dashboard/src/router/AuthRoutes.ts
+index 5781646..bd5f6fe 100644
+--- a/dashboard/src/router/AuthRoutes.ts
++++ b/dashboard/src/router/AuthRoutes.ts
+@@ -1,3 +1,5 @@
++import type { RouteLocationNormalized } from 'vue-router';
++
+ const AuthRoutes = {
+   path: '/auth',
+   component: () => import('@/layouts/blank/BlankLayout.vue'),
+@@ -14,6 +16,15 @@ const AuthRoutes = {
+       name: 'Setup',
+       path: '/auth/setup',
+       component: () => import('@/views/authentication/auth/SetupPage.vue')
++    },
++    {
++      name: 'Onboarding',
++      path: '/auth/onboarding',
++      meta: { requiresAuth: true },
++      redirect: (to: RouteLocationNormalized) => ({
++        path: '/chat/onboarding',
++        query: to.query
++      })
+     }
+   ]
+ };
+diff --git a/dashboard/src/stores/auth.ts b/dashboard/src/stores/auth.ts
+index e8ed611..df4826f 100644
+--- a/dashboard/src/stores/auth.ts
++++ b/dashboard/src/stores/auth.ts
+@@ -22,7 +22,7 @@ export const useAuthStore = defineStore("auth", {
+     returnUrl: null,
+   }),
+   actions: {
+-    async finishAuthenticatedSession(data: any): Promise<void> {
++    async finishAuthenticatedSession(data: any, continueSetup = false): Promise<void> {
+       this.username = data.username;
+       localStorage.setItem('user', this.username);
+       localStorage.setItem('token', data.token);
+@@ -59,7 +59,13 @@ export const useAuthStore = defineStore("auth", {
+         router.replace({ path: '/auth/setup', query: { redirect: installReturnUrl } });
+         return;
+       }
+-      if (installReturnUrl) {
++      if (continueSetup && data?.onboarding_required === true) {
++        router.replace(
++          installReturnUrl
++            ? { path: '/chat/onboarding', query: { redirect: installReturnUrl } }
++            : '/chat/onboarding',
++        );
++      } else if (installReturnUrl) {
+         router.replace(installReturnUrl);
+       } else if (await this.checkOnboardingCompleted()) {
+         router.push('/dashboard/default');
+@@ -147,7 +153,7 @@ export const useAuthStore = defineStore("auth", {
+           return Promise.reject(res.data.message);
+         }
+ 
+-        await this.finishAuthenticatedSession(res.data.data);
++        await this.finishAuthenticatedSession(res.data.data, true);
+       } catch (error) {
+         return Promise.reject(error);
+       }
+@@ -166,7 +172,7 @@ export const useAuthStore = defineStore("auth", {
+         const sources = providerRes.data.data?.provider_sources || [];
+         const sourceMap = new Map();
+         sources.forEach((s: any) => sourceMap.set(s.id, s.provider_type));
+-        
++
+         const hasProvider = providers.some((provider: any) => {
+           if (provider.provider_type) return provider.provider_type === 'chat_completion';
+           if (provider.provider_source_id) {
+diff --git a/dashboard/src/types/desktop-bridge.d.ts b/dashboard/src/types/desktop-bridge.d.ts
+index d60eb84..bc1e744 100644
+--- a/dashboard/src/types/desktop-bridge.d.ts
++++ b/dashboard/src/types/desktop-bridge.d.ts
+@@ -27,10 +27,22 @@ declare global {
+     ) => Promise<AstrBotDesktopAppUpdateResult>;
+   }
+ 
++  type AstrBotDesktopHome = 'chat' | 'bot';
++
++  interface AstrBotDesktopLaunchPreferences {
++    home: AstrBotDesktopHome;
++    onboardingCompleted: boolean;
++  }
++
+   interface Window {
+     astrbotAppUpdater?: AstrBotAppUpdaterBridge;
+     astrbotDesktop?: {
+       isDesktop: boolean;
++      getLaunchPreferences?: () => Promise<AstrBotDesktopLaunchPreferences | null>;
++      saveLaunchPreferences?: (home: AstrBotDesktopHome, completeOnboarding: boolean) => Promise<{
++        ok: boolean;
++        reason: string | null;
++      }>;
+       isDesktopRuntime: () => Promise<boolean>;
+       getBackendState: () => Promise<{
+         running: boolean;
+diff --git a/dashboard/src/views/Settings.vue b/dashboard/src/views/Settings.vue
+index f0481ce..60d8001 100644
+--- a/dashboard/src/views/Settings.vue
++++ b/dashboard/src/views/Settings.vue
+@@ -98,6 +98,26 @@
+                     </div>
+                     <div class="settings-section__content">
+                         <div class="settings-list-card">
++                            <div v-if="desktopHome !== null" class="settings-item">
++                                <div class="settings-item__label">
++                                    <div class="settings-item__title">{{ tm('desktopHome.title') }}</div>
++                                    <div v-if="desktopHomeError" role="alert" class="text-error">
++                                        {{ tm('desktopHome.saveError') }}
++                                    </div>
++                                </div>
++                                <div class="settings-item__control">
++                                    <v-select
++                                        :model-value="desktopHome"
++                                        :items="desktopHomeOptions"
++                                        :aria-label="tm('desktopHome.title')"
++                                        :disabled="savingDesktopHome"
++                                        density="compact"
++                                        variant="outlined"
++                                        hide-details
++                                        @update:model-value="saveDesktopHome"
++                                    />
++                                </div>
++                            </div>
+                             <div class="settings-item">
+                                 <div class="settings-item__label">
+                                     <div class="settings-item__title">{{ tm('chatNavigation.title') }}</div>
+@@ -226,6 +246,18 @@
+                     </div>
+                     <div class="settings-section__content">
+                         <div class="settings-list-card">
++                            <div class="settings-item">
++                                <div class="settings-item__label">
++                                    <div class="settings-item__title">{{ tm('system.onboarding.title') }}</div>
++                                    <div class="settings-item__subtitle">{{ tm('system.onboarding.subtitle') }}</div>
++                                </div>
++                                <div class="settings-item__control">
++                                    <v-btn color="primary" variant="tonal" prepend-icon="mdi-restart" to="/chat/onboarding">
++                                        {{ tm('system.onboarding.button') }}
++                                    </v-btn>
++                                </div>
++                            </div>
++
+                             <div class="settings-item">
+                                 <div class="settings-item__label">
+                                     <div class="settings-item__title">{{ tm('system.backup.title') }}</div>
+@@ -535,6 +567,30 @@ import { useToastStore } from '@/stores/toast';
+ import { askForConfirmation, useConfirmDialog } from '@/utils/confirmDialog';
+ 
+ const { tm } = useModuleI18n('features/settings');
++const desktopHome = ref(null);
++const desktopHomeError = ref(false);
++const savingDesktopHome = ref(false);
++const desktopHomeOptions = computed(() => [
++  { title: tm('desktopHome.chat'), value: 'chat' },
++  { title: tm('desktopHome.bot'), value: 'bot' },
++]);
++
++async function saveDesktopHome(home) {
++  const save = window.astrbotDesktop?.saveLaunchPreferences;
++  if (!save || savingDesktopHome.value) return;
++  savingDesktopHome.value = true;
++  desktopHomeError.value = false;
++  try {
++    const result = await save(home, false);
++    if (!result.ok) throw new Error(result.reason ?? '');
++    desktopHome.value = home;
++  } catch {
++    desktopHomeError.value = true;
++  } finally {
++    savingDesktopHome.value = false;
++  }
++}
++
+ const { tm: tmMeta } = useModuleI18n('features/config-metadata');
+ const { t, locale } = useI18n();
+ const toastStore = useToastStore();
+@@ -1149,6 +1205,9 @@ const resetThemeColors = () => {
+ };
+ 
+ onMounted(async () => {
++    void window.astrbotDesktop?.getLaunchPreferences?.().then((preferences) => {
++        desktopHome.value = preferences?.home ?? null;
++    });
+     await Promise.all([loadApiKeys(), loadSystemConfig()]);
+     serverClockTimer.value = window.setInterval(() => {
+         serverClockTickMs.value = performance.now();
+diff --git a/dashboard/src/views/authentication/auth/SetupPage.vue b/dashboard/src/views/authentication/auth/SetupPage.vue
+index ce4e39f..0010469 100644
+--- a/dashboard/src/views/authentication/auth/SetupPage.vue
++++ b/dashboard/src/views/authentication/auth/SetupPage.vue
+@@ -1,7 +1,7 @@
+ <script setup lang="ts">
+ import AuthSetup from '../authForms/AuthSetup.vue';
+ import LanguageSwitcher from '@/components/shared/LanguageSwitcher.vue';
+-import { computed, onMounted, ref } from 'vue';
++import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+ import { useAuthStore } from '@/stores/auth';
+ import { useRouter } from 'vue-router';
+ import { useCustomizerStore } from '@/stores/customizer';
+@@ -11,10 +11,12 @@ import { authApi } from '@/api/v1';
+ import { getPluginInstallReturnUrl } from '@/utils/pluginInstallLink.mjs';
+ 
+ const router = useRouter();
++const ready = ref(false);
+ const authStore = useAuthStore();
+ const customizer = useCustomizerStore();
+ const { tm: t } = useModuleI18n('features/auth');
+ const theme = useTheme();
++let active = true;
+ 
+ const themeOptions = [
+   { mode: 'light'  as const, icon: 'mdi-white-balance-sunny', labelKey: 'theme.light'  },
+@@ -33,35 +35,41 @@ const currentThemeIcon = computed(() => {
+   return 'mdi-white-balance-sunny';
+ });
+ 
++onBeforeUnmount(() => {
++  active = false;
++});
++
+ onMounted(async () => {
+   const hasToken = authStore.has_token();
+   const redirect = getPluginInstallReturnUrl(router, router.currentRoute.value.query.redirect);
+ 
+   try {
+     const setupStatus = await authApi.setupStatus();
++    if (!active) return;
++    if (setupStatus.data.status !== 'ok') throw new Error('Unable to check setup status');
+     const setupRequired = !!setupStatus.data?.data?.setup_required;
+     const canSkipDefaultPassword = !!setupStatus.data?.data?.skip_default_password_auth;
+-    if (
+-      !setupRequired ||
+-      (!hasToken && !canSkipDefaultPassword)
+-    ) {
++    if (!setupRequired || (!hasToken && !canSkipDefaultPassword)) {
+       router.replace({ path: '/auth/login', query: { redirect } });
++    } else {
++      ready.value = true;
+     }
+   } catch {
+-    router.replace({ path: '/auth/login', query: { redirect } });
++    if (active) router.replace({ path: '/auth/login', query: { redirect } });
+   }
+ });
+ </script>
+ 
+ <template>
+   <div class="setup-page-container">
+-    <v-card class="setup-card" elevation="1">
++    <v-progress-circular v-if="!ready" indeterminate color="primary" />
++    <v-card v-else class="setup-card" elevation="1">
+       <v-card-title>
+         <div class="setup-header">
+           <div class="setup-brand">
+             <img width="80" src="/favicon.svg" alt="AstrBot Logo">
+           </div>
+-          <div class="d-flex align-center gap-1">
++          <div class="d-flex align-center gap-1 flex-shrink-0">
+             <LanguageSwitcher />
+             <v-divider vertical class="mx-1"
+               style="height: 24px !important; opacity: 0.9 !important; align-self: center !important; border-color: rgba(var(--v-theme-primary), 0.45) !important;"></v-divider>
+@@ -116,7 +124,7 @@ onMounted(async () => {
+             </v-menu>
+           </div>
+         </div>
+-        <div class="setup-title">{{ t('setup.title') }}</div>
++        <h1 class="setup-title">{{ t('setup.title') }}</h1>
+         <div class="setup-subtitle">{{ t('setup.subtitle') }}</div>
+       </v-card-title>
+       <v-card-text>
+@@ -126,13 +134,13 @@ onMounted(async () => {
+   </div>
+ </template>
+ 
+-<style lang="scss">
++<style lang="scss" scoped>
+ .setup-page-container {
+   background-color: rgb(var(--v-theme-containerBg));
+   position: relative;
+-  width: 100vw;
+-  height: 100vh;
+-  overflow: hidden;
++  width: 100%;
++  min-height: 100dvh;
++  padding: 24px 16px;
+   display: flex;
+   justify-content: center;
+   align-items: center;
+@@ -140,9 +148,14 @@ onMounted(async () => {
+ 
+ .setup-card {
+   width: 420px;
++  max-width: 100%;
+   padding: 8px;
+ }
+ 
++.setup-card .v-card-title {
++  white-space: normal;
++}
++
+ .setup-header {
+   display: flex;
+   align-items: flex-start;
+diff --git a/openspec/openapi-v1.yaml b/openspec/openapi-v1.yaml
+index d0fb3c6..ba28683 100644
+--- a/openspec/openapi-v1.yaml
++++ b/openspec/openapi-v1.yaml
+@@ -138,6 +138,7 @@ paths:
+     post:
+       tags: [Auth]
+       summary: Complete first-run dashboard account setup
++      description: Successful responses include data.onboarding_required, true only for a new installation without configured models or platforms. Missing or false means no automatic onboarding.
+       operationId: setupAuth
+       security: []
+       requestBody:
+diff --git a/tests/test_onboarding_eligibility.py b/tests/test_onboarding_eligibility.py
+new file mode 100644
+index 0000000..cb0df43
+--- /dev/null
++++ b/tests/test_onboarding_eligibility.py
+@@ -0,0 +1,89 @@
++"""First-install eligibility must not be inferred from missing providers."""
++
++import copy
++import json
++from unittest.mock import AsyncMock, patch
++
++import pytest
++
++from astrbot.core.config.astrbot_config import AstrBotConfig
++from astrbot.core.config.default import DEFAULT_CONFIG
++from astrbot.dashboard.services.auth_service import AuthService
++
++
++def test_onboarding_marker_survives_restart_but_does_not_migrate_to_old_configs(
++    tmp_path,
++):
++    """Only creating a new global config opts into automatic onboarding."""
++    path = tmp_path / "cmd_config.json"
++    config = AstrBotConfig(str(path))
++    assert config["dashboard"]["onboarding_pending"] is True
++    assert DEFAULT_CONFIG["dashboard"]["onboarding_pending"] is False
++    assert AstrBotConfig(str(path))["dashboard"]["onboarding_pending"] is True
++
++    del config["dashboard"]["onboarding_pending"]
++    config.save_config()
++    assert AstrBotConfig(str(path))["dashboard"]["onboarding_pending"] is False
++
++    path.write_text("{}", encoding="utf-8")
++    assert AstrBotConfig(str(path))["dashboard"]["onboarding_pending"] is False
++    profile = AstrBotConfig(str(tmp_path / "profile.json"), schema={})
++    assert "dashboard" not in profile
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("pending", [True, False, None, "true"])
++@pytest.mark.parametrize("existing", [None, "platform", "provider", "provider_sources"])
++async def test_setup_consumes_explicit_eligibility_only_after_success(
++    tmp_path, pending, existing
++):
++    """Old, partial and disabled configurations never trigger the guide."""
++    path = tmp_path / "cmd_config.json"
++    data = copy.deepcopy(DEFAULT_CONFIG)
++    data["dashboard"]["onboarding_pending"] = pending
++    if existing:
++        data[existing] = [{"id": "existing", "enable": False}]
++    path.write_text(json.dumps(data), encoding="utf-8")
++    config = AstrBotConfig(str(path))
++    config["dashboard"]["jwt_secret"] = "onboarding-unit-test-secret-at-least-32-bytes"
++    service = AuthService(AsyncMock(), config, demo_mode=False)
++
++    rejected = await service.complete_setup(
++        {
++            "username": "tester",
++            "password": "Test-password-123",
++            "confirm_password": "wrong",
++        }
++    )
++    assert rejected.message != "Setup completed successfully"
++    original_pending = config["dashboard"]["onboarding_pending"]
++    assert original_pending == (False if pending is None else pending)
++    with (
++        patch(
++            "astrbot.dashboard.services.auth_service.set_password_storage_upgraded",
++            new_callable=AsyncMock,
++        ),
++        patch(
++            "astrbot.dashboard.services.auth_service.set_password_change_required",
++            new_callable=AsyncMock,
++        ),
++    ):
++        result = await service.complete_setup(
++            {
++                "username": "tester",
++                "password": "Test-password-123",
++                "confirm_password": "Test-password-123",
++            }
++        )
++        assert result.data["onboarding_required"] is (
++            pending is True and existing is None
++        )
++        assert AstrBotConfig(str(path))["dashboard"]["onboarding_pending"] is False
++        repeated = await service.complete_setup(
++            {
++                "username": "tester",
++                "password": "Test-password-456",
++                "confirm_password": "Test-password-456",
++            }
++        )
++        assert repeated.data["onboarding_required"] is False

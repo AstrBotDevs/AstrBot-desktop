@@ -80,7 +80,12 @@ pub fn navigate_main_window_to_backend(
     cache_version: Option<&str>,
     startup_page_loaded: bool,
 ) -> Result<(), String> {
-    let backend_url = backend_dashboard_url(backend_url, cache_version)?;
+    let mut backend_url = Url::parse(&backend_dashboard_url(backend_url, cache_version)?)
+        .map_err(|error| format!("Invalid backend dashboard URL: {error}"))?;
+    backend_url
+        .query_pairs_mut()
+        .append_pair("astrbot_launch", "1");
+    let backend_url = backend_url.to_string();
     let Some(window) = app_handle.get_webview_window("main") else {
         return Err("Main window is unavailable after backend startup.".to_string());
     };

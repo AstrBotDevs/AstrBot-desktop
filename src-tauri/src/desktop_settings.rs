@@ -42,6 +42,22 @@ pub(crate) enum DesktopSettingKey {
 }
 
 const STARTUP_THEME_FIELD: &str = "startupTheme";
+const LAUNCH_PREFERENCES_FIELD: &str = "launchPreferences";
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DesktopHome {
+    Chat,
+    #[default]
+    Bot,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct LaunchPreferences {
+    pub(crate) home: DesktopHome,
+    pub(crate) onboarding_completed: bool,
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -142,6 +158,13 @@ impl Default for DesktopSettings {
 }
 
 impl DesktopSettings {
+    pub(crate) fn launch_preferences(&self) -> LaunchPreferences {
+        self.other
+            .get(LAUNCH_PREFERENCES_FIELD)
+            .and_then(|value| LaunchPreferences::deserialize(value).ok())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn startup_theme(&self) -> StartupTheme {
         self.other
             .get(STARTUP_THEME_FIELD)
@@ -333,6 +356,24 @@ pub(crate) fn grant_plugin_ui_extension(
     Ok(state)
 }
 
+pub(crate) fn write_launch_preferences(
+    packaged_root_dir: Option<&Path>,
+    home: DesktopHome,
+    complete_onboarding: bool,
+) -> Result<DesktopSettings, String> {
+    update_desktop_settings(packaged_root_dir, |state| {
+        let preferences = LaunchPreferences {
+            home,
+            onboarding_completed: complete_onboarding
+                || state.launch_preferences().onboarding_completed,
+        };
+        state.other.insert(
+            LAUNCH_PREFERENCES_FIELD.into(),
+            serde_json::to_value(preferences).expect("serialize launch preferences"),
+        );
+    })
+}
+
 pub(crate) fn write_startup_theme(
     packaged_root_dir: Option<&Path>,
     theme: StartupTheme,
@@ -436,6 +477,30 @@ mod tests {
     #[test]
     fn desktop_settings_default_preserves_existing_close_to_tray_behavior() {
         assert_eq!(DesktopSettings::default(), settings(false, false, true));
+    }
+
+    #[test]
+    fn changing_home_after_onboarding_preserves_completion() {
+        let _root_guard = EnvVarGuard::clear(crate::ASTRBOT_ROOT_ENV);
+        let root = tempfile::tempdir().unwrap();
+        let root = Some(root.path());
+        assert_eq!(
+            read_desktop_settings(root).launch_preferences(),
+            LaunchPreferences::default()
+        );
+        write_launch_preferences(root, DesktopHome::Chat, true).unwrap();
+        assert_eq!(
+            read_desktop_settings(root).launch_preferences().home,
+            DesktopHome::Chat
+        );
+        write_launch_preferences(root, DesktopHome::Bot, false).unwrap();
+        assert_eq!(
+            read_desktop_settings(root).launch_preferences(),
+            LaunchPreferences {
+                home: DesktopHome::Bot,
+                onboarding_completed: true,
+            }
+        );
     }
 
     #[test]

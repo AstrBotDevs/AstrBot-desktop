@@ -37,7 +37,10 @@ pub fn should_apply_startup_loading_mode(webview_label: &str, page_url: &Url) ->
         return false;
     }
 
-    if matches!(page_url.scheme(), "http" | "https") {
+    if !(matches!(page_url.scheme(), "tauri" | "file")
+        || (matches!(page_url.scheme(), "http" | "https")
+            && page_url.host_str() == Some("tauri.localhost")))
+    {
         return false;
     }
 

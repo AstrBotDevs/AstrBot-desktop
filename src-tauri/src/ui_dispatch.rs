@@ -2,6 +2,7 @@ use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 use crate::bridge::commands::desktop_bridge_open_repair_install;
+use crate::runtime_download::{is_runtime_error, RuntimeProgress};
 
 const STARTUP_ERROR_TITLE: &str = "AstrBot - 启动失败 / Startup failed";
 const REPAIR_INSTALL_LABEL: &str = "下载完整安装包 / Download full installer";
@@ -13,14 +14,27 @@ const STALE_WEBUI_ERROR_PREFIX: &str = "A different or stale AstrBot WebUI is al
 fn startup_error_is_repairable(message: &str) -> bool {
     message.starts_with(PACKAGED_RESOURCE_ERROR_PREFIX)
         || message.starts_with(STALE_WEBUI_ERROR_PREFIX)
+        || is_runtime_error(message)
 }
 
 fn startup_error_script(message: &str, repairable: bool) -> String {
+    let retryable = is_runtime_error(message);
     let message_json = serde_json::to_string(message)
         .unwrap_or_else(|_| "\"AstrBot startup failed.\"".to_string());
     format!(
-        "(() => {{ const message = {message_json}; window.__astrbotPendingStartupError = message; window.__astrbotStartupRepairAvailable = {repairable}; if (typeof window.__astrbotShowStartupError === 'function') {{ window.__astrbotShowStartupError(message); }} }})();"
+        "(() => {{ const message = {message_json}; window.__astrbotPendingStartupError = message; window.__astrbotStartupRepairAvailable = {repairable}; window.__astrbotRuntimeRetryAvailable = {retryable}; if (typeof window.__astrbotShowStartupError === 'function') {{ window.__astrbotShowStartupError(message); }} }})();"
     )
+}
+
+pub(crate) fn show_runtime_progress(app: &AppHandle, progress: RuntimeProgress) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    if let Ok(progress) = serde_json::to_string(&progress) {
+        let _ = window.eval(format!(
+            "delete window.__astrbotPendingStartupError; window.__astrbotRuntimeProgress = {progress}; window.__astrbotShowRuntimeProgress?.({progress});"
+        ));
+    }
 }
 
 pub fn run_on_main_thread_dispatch<F>(

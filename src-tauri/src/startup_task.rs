@@ -8,7 +8,7 @@ use std::{
 
 use tauri::{AppHandle, Manager};
 
-use crate::{navigate_main_window_to_backend, ui_dispatch, BackendState};
+use crate::{navigate_main_window_to_backend, runtime_download, ui_dispatch, BackendState};
 
 const DASHBOARD_LOAD_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -53,6 +53,15 @@ impl StartupPage {
 
     fn is_loaded(&self) -> bool {
         matches!(self, Self::Loaded)
+    }
+
+    fn retry(&mut self) -> bool {
+        if matches!(self, Self::NativeError) {
+            *self = Self::Loaded;
+            true
+        } else {
+            false
+        }
     }
 
     fn begin_dashboard_load(&mut self) -> (bool, Receiver<()>) {
@@ -122,6 +131,13 @@ where
         let startup_worker_handle = startup_app_handle.clone();
         let startup_result = tauri::async_runtime::spawn_blocking(move || {
             let state = startup_worker_handle.state::<BackendState>();
+            if !state.has_custom_backend_command() {
+                runtime_download::prepare(
+                    &startup_worker_handle,
+                    |progress| ui_dispatch::show_runtime_progress(&startup_worker_handle, progress),
+                    || state.is_quitting(),
+                )?;
+            }
             state.ensure_backend_ready(&startup_worker_handle)
         })
         .await
@@ -151,6 +167,24 @@ where
             log(&error);
         }
     });
+}
+
+#[tauri::command]
+pub(crate) fn retry_runtime_startup(webview: tauri::Webview) -> Result<(), String> {
+    let url = webview.url().map_err(|error| error.to_string())?;
+    if !crate::window::startup_loading::should_apply_startup_loading_mode(webview.label(), &url) {
+        return Err("The startup window is required.".into());
+    }
+    let app = webview.app_handle();
+    if app.state::<BackendState>().is_quitting() || runtime_download::descriptor().is_none() {
+        return Err("Runtime setup is unavailable.".into());
+    }
+    if !app.state::<Mutex<StartupPage>>().lock().unwrap().retry() {
+        return Err("AstrBot is already starting.".into());
+    }
+    let _ = webview.window().set_title("AstrBot");
+    spawn_startup_task(app.clone(), crate::append_startup_log);
+    Ok(())
 }
 
 #[cfg(test)]

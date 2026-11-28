@@ -376,6 +376,10 @@ fn parse_desktop_auth_session(payload: &serde_json::Value) -> Option<DesktopAuth
     Some(DesktopAuthSession {
         token,
         username: username.to_string(),
+        onboarding_required: data
+            .get("onboarding_required")
+            .and_then(|value| value.as_bool())
+            == Some(true),
     })
 }
 

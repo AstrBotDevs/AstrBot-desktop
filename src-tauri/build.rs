@@ -9,6 +9,7 @@ const TAURI_CONFIG_PATH: &str = "tauri.conf.json";
 const BACKEND_RESOURCE_SOURCE: &str = "../resources/backend";
 const WEBUI_RESOURCE_SOURCE: &str = "../resources/webui";
 const RUNTIME_MANIFEST_RELATIVE_PATH: &str = "../resources/backend/runtime-manifest.json";
+const RUNTIME_DOWNLOAD_DESCRIPTOR: &str = "../resources/lightweight/runtime.json";
 const DEVELOPMENT_UNBOUND_MANIFEST: &str = "development-unbound";
 
 fn load_bundle_resource_alias(tauri_config: &Value, source_relative_path: &str) -> String {
@@ -88,6 +89,27 @@ fn runtime_manifest_sha256() -> String {
     }
 }
 
+fn write_runtime_download_descriptor(manifest_sha256: &str) {
+    println!("cargo:rerun-if-env-changed=ASTRBOT_DESKTOP_LIGHTWEIGHT");
+    let descriptor = if env::var("ASTRBOT_DESKTOP_LIGHTWEIGHT").as_deref() == Ok("1") {
+        println!("cargo:rerun-if-changed={RUNTIME_DOWNLOAD_DESCRIPTOR}");
+        let contents = fs::read_to_string(RUNTIME_DOWNLOAD_DESCRIPTOR)
+            .expect("lightweight build requires a prepared runtime.json");
+        let descriptor: Value = serde_json::from_str(&contents).expect("invalid runtime.json");
+        assert_eq!(
+            descriptor["manifestSha256"].as_str(),
+            Some(manifest_sha256),
+            "lightweight runtime does not match the manifest for this build"
+        );
+        contents
+    } else {
+        "null".into()
+    };
+    let out_dir = env::var_os("OUT_DIR").expect("Cargo did not provide OUT_DIR");
+    fs::write(Path::new(&out_dir).join("desktop-runtime.json"), descriptor)
+        .expect("write embedded runtime descriptor");
+}
+
 fn main() {
     let marker_path = Path::new("windows").join("portable-runtime-marker.txt");
     let tauri_config_path = Path::new(TAURI_CONFIG_PATH);
@@ -113,10 +135,9 @@ fn main() {
     let webui_resource_alias = load_bundle_resource_alias(&tauri_config, WEBUI_RESOURCE_SOURCE);
     println!("cargo:rustc-env=ASTRBOT_BACKEND_RESOURCE_ALIAS={backend_resource_alias}");
     println!("cargo:rustc-env=ASTRBOT_WEBUI_RESOURCE_ALIAS={webui_resource_alias}");
-    println!(
-        "cargo:rustc-env=ASTRBOT_RUNTIME_MANIFEST_SHA256={}",
-        runtime_manifest_sha256()
-    );
+    let manifest_sha256 = runtime_manifest_sha256();
+    println!("cargo:rustc-env=ASTRBOT_RUNTIME_MANIFEST_SHA256={manifest_sha256}");
+    write_runtime_download_descriptor(&manifest_sha256);
 
     tauri_build::build()
 }

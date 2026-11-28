@@ -61,13 +61,18 @@ name = "astrbot-desktop-tauri"
 version = "4.29.4"
 dependencies = [
  "chrono",
+ "flate2",
+ "fs2",
  "getrandom 0.3.4",
  "home",
+ "reqwest",
+ "rustls",
  "semver",
  "serde",
  "serde_json",
  "sha2",
  "shlex",
+ "tar",
  "tauri",
  "tauri-build",
  "tauri-plugin-autostart",
@@ -1075,6 +1080,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fs2"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9564fc758e15025b46aa6643b1b77d047d1a56a1aea6e01002ac0c7026876213"
+dependencies = [
+ "libc",
+ "winapi",
+]
+
+[[package]]
 name = "futf"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1091,6 +1106,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "07bbe89c50d7a535e539b8c17bc0b49bdb77747034daa8087407d655f3f7cc1d"
 dependencies = [
  "futures-core",
+ "futures-sink",
 ]
 
 [[package]]
@@ -3003,6 +3019,7 @@ checksum = "ab3f43e3283ab1488b624b44b0e988d0acea0b3214e694730a055cb6b2efa801"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "http",
