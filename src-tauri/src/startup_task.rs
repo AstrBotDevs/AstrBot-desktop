@@ -10,7 +10,7 @@ use tauri::{AppHandle, Manager};
 
 use crate::{navigate_main_window_to_backend, runtime_download, ui_dispatch, BackendState};
 
-const DASHBOARD_LOAD_TIMEOUT: Duration = Duration::from_secs(10);
+const DASHBOARD_LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(crate) enum StartupPage {

@@ -51,7 +51,14 @@ const requiredSourceEntries = [
   'requirements.txt',
   'samples/stt_health_check.wav',
 ];
-const optionalSourceEntries = ['changelogs'];
+const optionalSourceEntries = [
+  'changelogs',
+  'FIRST_NOTICE.md',
+  'FIRST_NOTICE.zh-CN.md',
+  'FIRST_NOTICE.en-US.md',
+  'FIRST_NOTICE.ja-JP.md',
+  'FIRST_NOTICE.ru-RU.md',
+];
 
 const requireSourceDir = () => {
   if (!sourceDir) {
@@ -428,7 +435,7 @@ const copyAppSources = (resolvedSourceDir) => {
     copyTree(sourcePath, targetPath);
   }
 
-  // Changelog files are used by dashboard changelog APIs; keep build resilient for older sources.
+  // Dashboard changelog and notice APIs read these from the source root.
   for (const relativePath of optionalSourceEntries) {
     const sourcePath = path.join(resolvedSourceDir, relativePath);
     if (!fs.existsSync(sourcePath)) {

@@ -1510,7 +1510,7 @@ index 0000000..5351c31
 +</script>
 diff --git a/dashboard/src/components/onboarding/OnboardingSetup.vue b/dashboard/src/components/onboarding/OnboardingSetup.vue
 new file mode 100644
-index 0000000..26e5e64
+index 0000000..0744bba
 --- /dev/null
 +++ b/dashboard/src/components/onboarding/OnboardingSetup.vue
 @@ -0,0 +1,1380 @@
@@ -1578,6 +1578,17 @@ index 0000000..26e5e64
 +                  :action-label="tm(entry.expanded ? 'guide.collapse' : 'guide.view')"
 +                  @action="toggleNoticeExpanded(entry)"
 +                >
++                  <v-radio-group
++                    v-if="desktopPreferences"
++                    v-model="desktopHome"
++                    :label="settingsTm('desktopHome.title')"
++                    :disabled="savingDesktopPreferences"
++                    hide-details
++                    inline
++                  >
++                    <v-radio value="chat" :label="settingsTm('desktopHome.chat')" />
++                    <v-radio value="bot" :label="settingsTm('desktopHome.bot')" />
++                  </v-radio-group>
 +                  <ReadmeDialog embedded :show="true" mode="first-notice" />
 +                  <template #footer>
 +                    <v-btn variant="text" :disabled="busy" @click="close">
@@ -1755,17 +1766,6 @@ index 0000000..26e5e64
 +                  variant="welcome"
 +                >
 +                  <OnboardingWelcome />
-+                  <v-radio-group
-+                    v-if="desktopPreferences"
-+                    v-model="desktopHome"
-+                    :label="settingsTm('desktopHome.title')"
-+                    :disabled="savingDesktopPreferences"
-+                    hide-details
-+                    inline
-+                  >
-+                    <v-radio value="chat" :label="settingsTm('desktopHome.chat')" />
-+                    <v-radio value="bot" :label="settingsTm('desktopHome.bot')" />
-+                  </v-radio-group>
 +                  <p v-if="desktopPreferenceError" role="alert" class="text-error">
 +                    {{ settingsTm('desktopHome.saveError') }}
 +                  </p>
