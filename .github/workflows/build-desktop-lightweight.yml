@@ -40,6 +40,7 @@ jobs:
       CXXFLAGS_x86_64_unknown_linux_gnu: '-march=x86-64 -mtune=generic'
       APPIMAGE_EXTRACT_AND_RUN: '1'
       NO_STRIP: '1'
+      ASTRBOT_DESKTOP_TARGET_ARCH: ${{ endsWith(matrix.target, '-arm64') && 'arm64' || 'amd64' }}
       ASTRBOT_DESKTOP_CRYPTOGRAPHY_FALLBACK_VERSIONS: ${{ vars.ASTRBOT_DESKTOP_CRYPTOGRAPHY_FALLBACK_VERSIONS || '' }}
       ASTRBOT_DESKTOP_WINDOWS_ARM_BACKEND_ARCH: ${{ vars.ASTRBOT_DESKTOP_WINDOWS_ARM_BACKEND_ARCH || '' }}
     steps:
@@ -57,21 +58,17 @@ jobs:
         run: pnpm run build:lightweight prepare
 
       - name: Sign the macOS runtime
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && inputs.publish_release
         shell: bash
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
-          PUBLISH_RELEASE: ${{ inputs.publish_release }}
         run: |
           set -euo pipefail
           if [ -z "${APPLE_CERTIFICATE}" ]; then
-            if [ "${PUBLISH_RELEASE}" = true ]; then
-              echo "::error::Publishing requires a Developer ID certificate for the macOS runtime."
-              exit 1
-            fi
-            exit 0
+            echo "::error::Publishing requires a Developer ID certificate for the macOS runtime."
+            exit 1
           fi
           cert="${RUNNER_TEMP}/astrbot-lightweight.p12"
           keychain="${RUNNER_TEMP}/astrbot-lightweight.keychain"
@@ -100,11 +97,11 @@ jobs:
         env:
           RUNTIME_MIRROR: ${{ vars.ASTRBOT_DESKTOP_RUNTIME_MIRROR_BASE_URL }}
           PUBLISH_RELEASE: ${{ inputs.publish_release }}
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_CERTIFICATE: ${{ inputs.publish_release && secrets.APPLE_CERTIFICATE || '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ inputs.publish_release && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          APPLE_ID: ${{ inputs.publish_release && secrets.APPLE_ID || '' }}
+          APPLE_PASSWORD: ${{ inputs.publish_release && secrets.APPLE_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ inputs.publish_release && secrets.APPLE_TEAM_ID || '' }}
         run: |
           set -euo pipefail
           urls=(--runtime-base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${PREVIEW_TAG}")
