@@ -96,11 +96,9 @@ where
     }
 
     for address in addrs {
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|remaining| !remaining.is_zero())
-            .ok_or_else(|| inconclusive("probe timed out"))?;
-        match TcpStream::connect_timeout(&address, remaining) {
+        // Each address gets the whole budget: a hostname such as localhost can resolve
+        // to several closed addresses, and Windows spends about two seconds on each.
+        match TcpStream::connect_timeout(&address, timeout) {
             Ok(_) => {
                 return Err(format!(
                     "Backend endpoint {display_url} is already answering. Stop the existing backend before starting another."
@@ -736,6 +734,26 @@ mod tests {
         assert_eq!(
             state.confirm_backend_endpoint_available(crate::DEFAULT_BACKEND_PING_TIMEOUT_MS),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn restart_endpoint_probe_gives_every_closed_address_the_full_timeout() {
+        let closed = || {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
+            listener.local_addr().expect("listener address")
+        };
+        let addresses = vec![closed(), closed()];
+
+        let result = confirm_backend_endpoint_available_with_resolver(
+            "http://backend.invalid:6185/",
+            &std::sync::Mutex::new(None),
+            Duration::from_millis(BACKEND_ENDPOINT_PROBE_MIN_TIMEOUT_MS),
+            move |_, _| Ok(addresses),
+        );
+        assert!(
+            result.is_ok(),
+            "two refused addresses must permit respawn: {result:?}"
         );
     }
 
