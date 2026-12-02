@@ -16,6 +16,9 @@ pub(crate) const GRACEFUL_STOP_TIMEOUT_MS: u64 = 10_000;
 // reported to the user instead of turning a restart into a long hang.
 pub(crate) const BACKEND_EXIT_CONFIRM_TIMEOUT_MS: u64 = 3_000;
 pub(crate) const BACKEND_EXIT_CONFIRM_POLL_INTERVAL_MS: u64 = 100;
+// Windows keeps retrying a loopback connect to a closed port for about two seconds
+// before it reports the refusal, so a shorter probe times out on a free port.
+pub(crate) const BACKEND_ENDPOINT_PROBE_MIN_TIMEOUT_MS: u64 = 3_000;
 #[cfg(target_os = "windows")]
 pub(crate) const SYSTEM_SHUTDOWN_STOP_TIMEOUT_MS: u64 = 2_000;
 pub(crate) const DEFAULT_BACKEND_READY_POLL_INTERVAL_MS: u64 = 300;

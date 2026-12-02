@@ -9,7 +9,8 @@ use url::{Host, Url};
 use crate::{
     backend::http_response,
     desktop_auth::{DesktopAuthSession, DESKTOP_SESSION_ENDPOINT, DESKTOP_SESSION_HEADER},
-    BackendState, DESKTOP_AUTH_REQUEST_TIMEOUT_MS, GRACEFUL_RESTART_START_TIME_TIMEOUT_MS,
+    BackendState, BACKEND_ENDPOINT_PROBE_MIN_TIMEOUT_MS, DESKTOP_AUTH_REQUEST_TIMEOUT_MS,
+    GRACEFUL_RESTART_START_TIME_TIMEOUT_MS,
 };
 
 const MAX_BACKEND_HTTP_HEADER_BYTES: usize = 64 * 1024;
@@ -138,7 +139,7 @@ impl BackendState {
         confirm_backend_endpoint_available_with_resolver(
             &self.backend_url,
             &self.endpoint_resolver,
-            Duration::from_millis(timeout_ms.max(1)),
+            Duration::from_millis(timeout_ms.max(BACKEND_ENDPOINT_PROBE_MIN_TIMEOUT_MS)),
             |host, port| {
                 (host.as_str(), port)
                     .to_socket_addrs()
@@ -565,7 +566,7 @@ mod tests {
         let result = confirm_backend_endpoint_available_with_resolver(
             "http://backend.invalid:6185/",
             &resolver_worker,
-            Duration::from_millis(200),
+            Duration::from_millis(BACKEND_ENDPOINT_PROBE_MIN_TIMEOUT_MS),
             move |_, _| Ok(vec![address]),
         );
         assert!(
@@ -712,12 +713,29 @@ mod tests {
         let result = confirm_backend_endpoint_available_with_resolver(
             &format!("http://{address}/"),
             &std::sync::Mutex::new(None),
-            Duration::from_millis(200),
+            Duration::from_millis(BACKEND_ENDPOINT_PROBE_MIN_TIMEOUT_MS),
             |_, _| panic!("numeric addresses must not invoke DNS"),
         );
         assert!(
             result.is_ok(),
             "a refused connection must permit respawn: {result:?}"
+        );
+    }
+
+    #[test]
+    fn restart_endpoint_probe_waits_for_a_slow_loopback_refusal() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let address = listener.local_addr().expect("listener address");
+        drop(listener);
+        let state = BackendState {
+            backend_url: format!("http://{address}/"),
+            ..BackendState::default()
+        };
+
+        // Windows reports the refusal after about two seconds, longer than the default ping.
+        assert_eq!(
+            state.confirm_backend_endpoint_available(crate::DEFAULT_BACKEND_PING_TIMEOUT_MS),
+            Ok(())
         );
     }
 
@@ -787,7 +805,7 @@ mod tests {
         let error = confirm_backend_endpoint_available_with_resolver(
             "http://backend.invalid:6185/",
             &std::sync::Mutex::new(None),
-            Duration::from_millis(200),
+            Duration::from_millis(BACKEND_ENDPOINT_PROBE_MIN_TIMEOUT_MS),
             move |_, _| Ok(vec![available, occupied]),
         )
         .expect_err("one answering address must block a respawn");
