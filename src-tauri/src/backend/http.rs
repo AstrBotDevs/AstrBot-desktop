@@ -146,9 +146,9 @@ mod windows_loopback_probe {
 
     use windows_sys::Win32::Networking::WinSock::{
         closesocket, connect, getsockopt, ioctlsocket, select, socket, WSAGetLastError, WSAIoctl,
-        AF_INET, AF_INET6, FD_SET, FIONBIO, IN6_ADDR, IN6_ADDR_0, INVALID_SOCKET, IN_ADDR,
-        IN_ADDR_0, IPPROTO_TCP, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKET, SOCKET_ERROR,
-        SOCK_STREAM, SOL_SOCKET, SO_ERROR, TIMEVAL, WSAEINPROGRESS, WSAEWOULDBLOCK,
+        WSAStartup, AF_INET, AF_INET6, FD_SET, FIONBIO, IN6_ADDR, IN6_ADDR_0, INVALID_SOCKET,
+        IN_ADDR, IN_ADDR_0, IPPROTO_TCP, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKET, SOCKET_ERROR,
+        SOCK_STREAM, SOL_SOCKET, SO_ERROR, TIMEVAL, WSADATA, WSAEINPROGRESS, WSAEWOULDBLOCK,
     };
 
     /// `SIO_TCP_INITIAL_RTO` is `_WSAIOW(IOC_VENDOR, 17)`, which windows-sys
@@ -171,9 +171,14 @@ mod windows_loopback_probe {
 
     /// Connect to a loopback address with SYN retransmissions disabled.
     ///
-    /// Returns `None` when the raw socket cannot be prepared, so the caller can
-    /// fall back to the standard connect path instead of failing the probe.
+    /// Returns `None` when the raw socket cannot be prepared or the provider
+    /// rejects the RTO option, so the caller falls back to the standard connect
+    /// path instead of probing with retransmissions still enabled.
     pub(super) fn probe(address: SocketAddr, timeout: Duration) -> Option<io::Result<TcpStream>> {
+        if !winsock_ready() {
+            return None;
+        }
+
         let mut storage: SockAddrStorage = unsafe { std::mem::zeroed() };
         let (family, length) = match address {
             SocketAddr::V4(v4) => {
@@ -203,7 +208,10 @@ mod windows_loopback_probe {
             return None;
         }
 
-        disable_syn_retransmissions(raw);
+        if !disable_syn_retransmissions(raw) {
+            unsafe { closesocket(raw) };
+            return None;
+        }
 
         let mut nonblocking: u32 = 1;
         if unsafe { ioctlsocket(raw, FIONBIO, &mut nonblocking) } == SOCKET_ERROR {
@@ -229,7 +237,17 @@ mod windows_loopback_probe {
         Some(Ok(stream))
     }
 
-    fn disable_syn_retransmissions(socket: usize) {
+    /// Winsock has to be initialised before the first socket call, and a probe
+    /// can be the first Winsock user in the process.
+    fn winsock_ready() -> bool {
+        static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *READY.get_or_init(|| {
+            let mut data: WSADATA = unsafe { std::mem::zeroed() };
+            unsafe { WSAStartup(0x0202, &mut data) == 0 }
+        })
+    }
+
+    fn disable_syn_retransmissions(socket: SOCKET) -> bool {
         let parameters = TcpInitialRtoParameters {
             rtt: TCP_INITIAL_RTO_UNSPECIFIED,
             max_syn_retransmissions: TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS,
@@ -246,7 +264,7 @@ mod windows_loopback_probe {
                 &mut returned,
                 null_mut(),
                 None,
-            );
+            ) == 0
         }
     }
 
@@ -898,6 +916,10 @@ mod tests {
         );
     }
 
+    /// Windows only: the Linux connect path always refuses a closed loopback
+    /// port at once, so only Windows can regress to the SYN retransmission
+    /// budget here.
+    #[cfg(windows)]
     #[test]
     fn loopback_probe_reports_a_closed_port_without_waiting_for_syn_retransmissions() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
@@ -905,14 +927,14 @@ mod tests {
         drop(listener);
 
         let started = Instant::now();
-        let error = connect_probe(address, Duration::from_millis(5_000))
+        let error = connect_probe(address, Duration::from_millis(800))
             .expect_err("a closed loopback port must be reported as refused");
         let elapsed = started.elapsed();
 
         assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
         assert!(
-            elapsed < Duration::from_millis(1_000),
-            "a closed loopback port must not wait for the SYN retransmission budget: {elapsed:?}"
+            elapsed < Duration::from_millis(500),
+            "a closed loopback port must be refused well inside the default probe budget: {elapsed:?}"
         );
     }
 
