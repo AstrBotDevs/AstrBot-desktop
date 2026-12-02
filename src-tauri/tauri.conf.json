@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "AstrBot",
-  "version": "4.29.4",
+  "version": "4.30.0",
   "identifier": "com.astrbot.desktop.tauri",
   "build": {
     "beforeDevCommand": "",
@@ -67,7 +67,13 @@
     }
   },
   "plugins": {
-    "deep-link": { "desktop": { "schemes": ["astrbot"] } },
+    "deep-link": {
+      "desktop": {
+        "schemes": [
+          "astrbot"
+        ]
+      }
+    },
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDlFOEY1REYyNTZEQ0VBMDkKUldRSjZ0eFc4bDJQbnNqTDVIUmNudXEwcXVMUWVPb0RxZHRiNHR0Y3JuRlJVSDlLRzhDWE9ZSkMK",
       "endpoints": [
