@@ -193,7 +193,8 @@ jobs:
             libgtk-3-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
-            patchelf
+            patchelf \
+            xdg-utils
 
       - name: Setup desktop build environment
         uses: ./.github/actions/setup-desktop-build
