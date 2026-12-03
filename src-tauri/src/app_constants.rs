@@ -37,7 +37,7 @@ pub(crate) const BACKEND_STARTUP_HEARTBEAT_PATH_ENV: &str =
     "ASTRBOT_BACKEND_STARTUP_HEARTBEAT_PATH";
 pub(crate) const DEFAULT_BACKEND_STARTUP_HEARTBEAT_RELATIVE_PATH: &str =
     "data/backend-startup-heartbeat.json";
-pub(crate) const DEFAULT_BACKEND_PING_TIMEOUT_MS: u64 = 800;
+pub(crate) const DEFAULT_BACKEND_PING_TIMEOUT_MS: u64 = 5_000;
 pub(crate) const BACKEND_PING_TIMEOUT_MIN_MS: u64 = 50;
 pub(crate) const BACKEND_PING_TIMEOUT_MAX_MS: u64 = 30_000;
 pub(crate) const BACKEND_PING_TIMEOUT_ENV: &str = "ASTRBOT_BACKEND_PING_TIMEOUT_MS";
@@ -55,3 +55,11 @@ pub(crate) const STARTUP_MODE_ENV: &str = "ASTRBOT_DESKTOP_STARTUP_MODE";
 pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(target_os = "windows")]
 pub(crate) const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn default_backend_ping_timeout_is_five_seconds() {
+        assert_eq!(super::DEFAULT_BACKEND_PING_TIMEOUT_MS, 5_000);
+    }
+}
