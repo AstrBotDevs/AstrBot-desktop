@@ -158,14 +158,22 @@ impl BackendState {
         };
         let port = parsed.port_or_known_default().unwrap_or(80);
         let timeout = Duration::from_millis(timeout_ms.max(50));
+        let started_at = Instant::now();
 
         let addrs = match (host.as_str(), port).to_socket_addrs() {
-            Ok(addrs) => addrs.collect::<Vec<_>>(),
+            Ok(addrs) => addrs,
             Err(_) => return false,
         };
-        addrs
-            .iter()
-            .any(|address| TcpStream::connect_timeout(address, timeout).is_ok())
+        for address in addrs {
+            let remaining = timeout.saturating_sub(started_at.elapsed());
+            if remaining.is_zero() {
+                return false;
+            }
+            if TcpStream::connect_timeout(&address, remaining).is_ok() {
+                return true;
+            }
+        }
+        false
     }
 
     pub(crate) fn request_backend_response_bytes(
