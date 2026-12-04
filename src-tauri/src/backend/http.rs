@@ -95,11 +95,7 @@ where
     }
 
     for address in addrs {
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|remaining| !remaining.is_zero())
-            .ok_or_else(|| inconclusive("probe timed out"))?;
-        match TcpStream::connect_timeout(&address, remaining) {
+        match connect_probe(address, deadline) {
             Ok(_) => {
                 return Err(format!(
                     "Backend endpoint {display_url} is already answering. Stop the existing backend before starting another."
@@ -114,6 +110,224 @@ where
         }
     }
     Ok(())
+}
+
+/// Probe one backend address, keeping [`TcpStream::connect_timeout`] semantics.
+///
+/// Windows answers a refused connection to a closed loopback port only after
+/// its SYN retransmission budget expires, which takes about two seconds. The
+/// endpoint check above only needs to tell a refused connection apart from an
+/// answering one, so loopback probes on Windows disable those retransmissions
+/// for the probe socket, the same way Chromium, curl and libuv do it.
+fn connect_probe(address: SocketAddr, deadline: Instant) -> std::io::Result<TcpStream> {
+    #[cfg(windows)]
+    if is_loopback_socket_address(&address) {
+        return loopback_probe_with_fallback(address, deadline, windows_loopback_probe::probe);
+    }
+    TcpStream::connect_timeout(&address, remaining_probe_time(deadline)?)
+}
+
+#[cfg(windows)]
+fn loopback_probe_with_fallback(
+    address: SocketAddr,
+    deadline: Instant,
+    fast_probe: impl FnOnce(SocketAddr, Instant) -> Option<std::io::Result<TcpStream>>,
+) -> std::io::Result<TcpStream> {
+    remaining_probe_time(deadline)?;
+    match fast_probe(address, deadline) {
+        Some(result) => result,
+        None => TcpStream::connect_timeout(&address, remaining_probe_time(deadline)?),
+    }
+}
+
+fn remaining_probe_time(deadline: Instant) -> std::io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|time| !time.is_zero())
+        .ok_or_else(|| ErrorKind::TimedOut.into())
+}
+
+#[cfg(windows)]
+mod windows_loopback_probe {
+    use std::{
+        io::{self, ErrorKind},
+        mem::size_of,
+        net::{SocketAddr, TcpStream},
+        os::windows::io::{FromRawSocket, RawSocket},
+        ptr::null_mut,
+        time::{Duration, Instant},
+    };
+
+    use windows_sys::Win32::Networking::WinSock::{
+        closesocket, connect, getsockopt, ioctlsocket, select, WSAGetLastError, WSAIoctl,
+        WSASocketW, WSAStartup, AF_INET, AF_INET6, FD_SET, FIONBIO, IN6_ADDR, IN6_ADDR_0,
+        INVALID_SOCKET, IN_ADDR, IN_ADDR_0, IPPROTO_TCP, SIO_TCP_INITIAL_RTO, SOCKADDR,
+        SOCKADDR_IN, SOCKADDR_IN6, SOCKET, SOCKET_ERROR, SOCK_STREAM, SOL_SOCKET, SO_ERROR,
+        TCP_INITIAL_RTO_PARAMETERS, TIMEVAL, WSADATA, WSAEINPROGRESS, WSAEWOULDBLOCK,
+        WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED,
+    };
+
+    #[repr(C)]
+    union SockAddrStorage {
+        v4: SOCKADDR_IN,
+        v6: SOCKADDR_IN6,
+    }
+
+    /// Connect to a loopback address with SYN retransmissions disabled.
+    ///
+    /// Returns `None` when the raw socket cannot be prepared or the provider
+    /// rejects the RTO option, so the caller falls back to the standard connect
+    /// path instead of probing with retransmissions still enabled.
+    pub(super) fn probe(address: SocketAddr, deadline: Instant) -> Option<io::Result<TcpStream>> {
+        if !winsock_ready() {
+            return None;
+        }
+
+        let mut storage: SockAddrStorage = unsafe { std::mem::zeroed() };
+        let (family, length) = match address {
+            SocketAddr::V4(v4) => {
+                let mut ipv4: IN_ADDR = unsafe { std::mem::zeroed() };
+                ipv4.S_un = IN_ADDR_0 {
+                    S_addr: u32::from_ne_bytes(v4.ip().octets()),
+                };
+                storage.v4.sin_family = AF_INET;
+                storage.v4.sin_port = v4.port().to_be();
+                storage.v4.sin_addr = ipv4;
+                (AF_INET as i32, size_of::<SOCKADDR_IN>() as i32)
+            }
+            SocketAddr::V6(v6) => {
+                let mut ipv6: IN6_ADDR = unsafe { std::mem::zeroed() };
+                ipv6.u = IN6_ADDR_0 {
+                    Byte: v6.ip().octets(),
+                };
+                storage.v6.sin6_family = AF_INET6;
+                storage.v6.sin6_port = v6.port().to_be();
+                storage.v6.sin6_addr = ipv6;
+                (AF_INET6 as i32, size_of::<SOCKADDR_IN6>() as i32)
+            }
+        };
+
+        let raw = unsafe {
+            WSASocketW(
+                family,
+                SOCK_STREAM,
+                IPPROTO_TCP,
+                std::ptr::null(),
+                0,
+                WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_OVERLAPPED,
+            )
+        };
+        if raw == INVALID_SOCKET {
+            return None;
+        }
+
+        if !disable_syn_retransmissions(raw) {
+            unsafe { closesocket(raw) };
+            return None;
+        }
+
+        let mut nonblocking: u32 = 1;
+        if unsafe { ioctlsocket(raw, FIONBIO, &mut nonblocking) } == SOCKET_ERROR {
+            unsafe { closesocket(raw) };
+            return None;
+        }
+
+        // Socket preparation consumes the same budget as the connection attempt.
+        if let Err(error) = super::remaining_probe_time(deadline) {
+            unsafe { closesocket(raw) };
+            return Some(Err(error));
+        }
+        let sockaddr = (&storage as *const SockAddrStorage).cast::<SOCKADDR>();
+        if unsafe { connect(raw, sockaddr, length) } == SOCKET_ERROR {
+            let error = unsafe { WSAGetLastError() };
+            if error != WSAEWOULDBLOCK && error != WSAEINPROGRESS {
+                unsafe { closesocket(raw) };
+                return Some(Err(io::Error::from_raw_os_error(error)));
+            }
+            if let Err(error) =
+                super::remaining_probe_time(deadline).and_then(|time| wait_writable(raw, time))
+            {
+                unsafe { closesocket(raw) };
+                return Some(Err(error));
+            }
+        }
+
+        let stream = unsafe { TcpStream::from_raw_socket(raw as RawSocket) };
+        Some(stream.set_nonblocking(false).map(|()| stream))
+    }
+
+    /// Winsock has to be initialised before the first socket call, and a probe
+    /// can be the first Winsock user in the process.
+    fn winsock_ready() -> bool {
+        static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *READY.get_or_init(|| {
+            let mut data: WSADATA = unsafe { std::mem::zeroed() };
+            unsafe { WSAStartup(0x0202, &mut data) == 0 }
+        })
+    }
+
+    fn disable_syn_retransmissions(socket: SOCKET) -> bool {
+        let parameters = TCP_INITIAL_RTO_PARAMETERS {
+            Rtt: u16::MAX,               // TCP_INITIAL_RTO_UNSPECIFIED_RTT
+            MaxSynRetransmissions: 0xfe, // TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS: (UCHAR)-2
+        };
+        let mut returned = 0u32;
+        unsafe {
+            WSAIoctl(
+                socket,
+                SIO_TCP_INITIAL_RTO,
+                (&parameters as *const TCP_INITIAL_RTO_PARAMETERS).cast(),
+                size_of::<TCP_INITIAL_RTO_PARAMETERS>() as u32,
+                null_mut(),
+                0,
+                &mut returned,
+                null_mut(),
+                None,
+            ) == 0
+        }
+    }
+
+    fn wait_writable(socket: SOCKET, timeout: Duration) -> io::Result<()> {
+        let mut write_set: FD_SET = unsafe { std::mem::zeroed() };
+        write_set.fd_count = 1;
+        write_set.fd_array[0] = socket;
+        // Winsock reports a failed non-blocking connect in the exception set,
+        // not in the write set, so both have to be watched.
+        let mut except_set: FD_SET = unsafe { std::mem::zeroed() };
+        except_set.fd_count = 1;
+        except_set.fd_array[0] = socket;
+        let timeout = TIMEVAL {
+            tv_sec: timeout.as_secs().min(i32::MAX as u64) as i32,
+            tv_usec: timeout.subsec_micros() as i32,
+        };
+
+        match unsafe { select(0, null_mut(), &mut write_set, &mut except_set, &timeout) } {
+            0 => return Err(io::Error::from(ErrorKind::TimedOut)),
+            SOCKET_ERROR => {
+                return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+            }
+            _ => {}
+        }
+
+        let mut socket_error: i32 = 0;
+        let mut length = size_of::<i32>() as i32;
+        if unsafe {
+            getsockopt(
+                socket,
+                SOL_SOCKET,
+                SO_ERROR,
+                (&mut socket_error as *mut i32).cast(),
+                &mut length,
+            )
+        } == SOCKET_ERROR
+        {
+            return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+        }
+        if socket_error != 0 {
+            return Err(io::Error::from_raw_os_error(socket_error));
+        }
+        Ok(())
+    }
 }
 
 trait ResponseReader: Read {
@@ -152,24 +366,26 @@ impl BackendState {
             Ok(url) => url,
             Err(_) => return false,
         };
-        let host = match parsed.host_str() {
-            Some(host) => host.to_string(),
+        // `host_str()` includes brackets for IPv6 literals; the socket resolver
+        // expects an unbracketed host when the port is supplied separately.
+        let host = match parsed.host() {
+            Some(Host::Ipv4(ip)) => ip.to_string(),
+            Some(Host::Ipv6(ip)) => ip.to_string(),
+            Some(Host::Domain(name)) => name.to_owned(),
             None => return false,
         };
         let port = parsed.port_or_known_default().unwrap_or(80);
         let timeout = Duration::from_millis(timeout_ms.max(50));
-        let started_at = Instant::now();
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            return false;
+        };
 
         let addrs = match (host.as_str(), port).to_socket_addrs() {
             Ok(addrs) => addrs,
             Err(_) => return false,
         };
         for address in addrs {
-            let remaining = timeout.saturating_sub(started_at.elapsed());
-            if remaining.is_zero() {
-                return false;
-            }
-            if TcpStream::connect_timeout(&address, remaining).is_ok() {
+            if connect_probe(address, deadline).is_ok() {
                 return true;
             }
         }
@@ -727,6 +943,113 @@ mod tests {
             result.is_ok(),
             "a refused connection must permit respawn: {result:?}"
         );
+    }
+
+    /// Windows only: the Linux connect path always refuses a closed loopback
+    /// port at once, so only Windows can regress to the SYN retransmission
+    /// budget here.
+    #[cfg(windows)]
+    #[test]
+    fn loopback_probe_reports_a_closed_port_without_waiting_for_syn_retransmissions() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let address = listener.local_addr().expect("listener address");
+        drop(listener);
+
+        let started = Instant::now();
+        let error = connect_probe(address, started + Duration::from_millis(800))
+            .expect_err("a closed loopback port must be reported as refused");
+        let elapsed = started.elapsed();
+
+        assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "a closed loopback port must be refused well inside the default probe budget: {elapsed:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn loopback_probe_applies_to_startup_ping_and_rejects_occupied_endpoint() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = BackendState {
+            backend_url: format!("http://{address}/"),
+            ..BackendState::default()
+        };
+        assert!(state.ping_backend(5000));
+        assert!(state
+            .confirm_backend_endpoint_available(5000)
+            .unwrap_err()
+            .contains("already answering"));
+        drop(listener);
+        let started = Instant::now();
+        assert!(!state.ping_backend(5000));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "startup ping waited for retransmissions"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn loopback_probe_creates_non_inheritable_socket() {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = windows_loopback_probe::probe(
+            listener.local_addr().unwrap(),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .expect("fast path unavailable")
+        .unwrap();
+        let mut flags = 0;
+        assert_ne!(
+            unsafe { GetHandleInformation(stream.as_raw_socket() as _, &mut flags) },
+            0
+        );
+        assert_eq!(flags & HANDLE_FLAG_INHERIT, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn loopback_probe_does_not_start_native_connect_after_setup_budget_expires() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        // Pass the outer budget check, then simulate an exhausted setup budget at
+        // the native layer. A timeout from select() alone would be too late:
+        // even a nonblocking connect can already have queued a connection.
+        let result = loopback_probe_with_fallback(
+            address,
+            Instant::now() + Duration::from_secs(5),
+            |address, _| windows_loopback_probe::probe(address, Instant::now()),
+        );
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn loopback_probe_fallback_uses_only_remaining_budget() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(loopback_probe_with_fallback(address, deadline, |_, _| None).is_ok());
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let result = loopback_probe_with_fallback(address, deadline, |_, deadline| {
+            std::thread::sleep(
+                deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(1),
+            );
+            None
+        });
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn loopback_probe_does_not_connect_after_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let result = connect_probe(listener.local_addr().unwrap(), Instant::now());
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
     }
 
     #[test]

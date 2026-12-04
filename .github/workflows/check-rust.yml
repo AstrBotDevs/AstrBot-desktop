@@ -11,6 +11,23 @@ permissions:
   contents: read
 
 jobs:
+  windows-loopback:
+    name: Windows loopback probes
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6.0.2
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+      - name: Ensure Tauri resource placeholders
+        shell: bash
+        run: |
+          mkdir -p resources/webui resources/backend
+          printf '%s\n' '<!doctype html><title>AstrBot Placeholder</title>' > resources/webui/index.html
+          printf '%s\n' '{}' > resources/backend/runtime-manifest.json
+      - name: Test Winsock startup probes
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked loopback_probe_
+
   rust:
     name: rustfmt + clippy + check
     runs-on: ubuntu-latest
