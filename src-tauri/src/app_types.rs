@@ -72,6 +72,9 @@ pub(crate) struct LaunchPlan {
 #[derive(Debug)]
 pub(crate) struct BackendState {
     pub(crate) child: Mutex<Option<Child>>,
+    /// Session-local Win32 shutdown event bound to the currently tracked packaged child PID.
+    #[cfg(target_os = "windows")]
+    pub(crate) shutdown_event: Mutex<Option<(u32, process_control::WindowsShutdownEvent)>>,
     /// Identity of the last process this shell spawned, captured while it was still
     /// running. Kept separately from `child` because the `Child` handle is consumed or
     /// dropped while the OS may still be tearing the process down.
@@ -137,6 +140,8 @@ impl Default for BackendState {
     fn default() -> Self {
         Self {
             child: Mutex::new(None),
+            #[cfg(target_os = "windows")]
+            shutdown_event: Mutex::new(None),
             last_spawned_identity: Mutex::new(None),
             backend_url: backend::config::normalize_backend_url(
                 &env::var("ASTRBOT_BACKEND_URL")

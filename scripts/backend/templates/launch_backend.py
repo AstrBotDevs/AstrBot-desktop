@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import _thread
 import atexit
 import ctypes
 import functools
 import json
 import os
 import runpy
+import signal
 import ssl
 import sys
 import threading
@@ -17,9 +19,18 @@ APP_DIR = BACKEND_DIR / "app"
 _WINDOWS_DLL_DIRECTORY_HANDLES: list[object] = []
 # Keep this in sync with BACKEND_STARTUP_HEARTBEAT_PATH_ENV in src-tauri/src/app_constants.rs.
 STARTUP_HEARTBEAT_ENV = "ASTRBOT_BACKEND_STARTUP_HEARTBEAT_PATH"
+# Keep this in sync with BACKEND_SHUTDOWN_EVENT_ENV in src-tauri/src/app_constants.rs.
+SHUTDOWN_EVENT_ENV = "ASTRBOT_BACKEND_SHUTDOWN_EVENT"
 RUNTIME_CORE_LOCK_ENV = "ASTRBOT_DESKTOP_CORE_LOCK_PATH"
 STARTUP_HEARTBEAT_INTERVAL_SECONDS = 2.0
 STARTUP_HEARTBEAT_STOP_JOIN_TIMEOUT_SECONDS = 1.0
+SHUTDOWN_EVENT_POLL_TIMEOUT_MS = 200
+SHUTDOWN_WATCHER_STOP_JOIN_TIMEOUT_SECONDS = 1.0
+_WIN32_SYNCHRONIZE = 0x00100000
+_WIN32_WAIT_OBJECT_0 = 0x00000000
+_WIN32_WAIT_TIMEOUT = 0x00000102
+_WIN32_WAIT_FAILED = 0xFFFFFFFF
+_SHUTDOWN_REQUESTED = threading.Event()
 
 
 def configure_stdio_utf8() -> None:
@@ -272,6 +283,101 @@ def start_startup_heartbeat() -> None:
     atexit.register(on_exit)
 
 
+def resolve_shutdown_event_name() -> str | None:
+    raw = os.environ.get(SHUTDOWN_EVENT_ENV, "").strip()
+    if not raw:
+        return None
+    return raw
+
+
+def request_graceful_shutdown() -> None:
+    _SHUTDOWN_REQUESTED.set()
+    try:
+        if signal.getsignal(signal.SIGINT) not in (signal.SIG_IGN, signal.SIG_DFL):
+            signal.raise_signal(signal.SIGINT)
+            return
+    except Exception:
+        pass
+    _thread.interrupt_main()
+
+
+def _open_windows_shutdown_event(event_name: str) -> tuple[object, int] | None:
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.OpenEventW.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    handle = kernel32.OpenEventW(_WIN32_SYNCHRONIZE, False, event_name)
+    if not handle:
+        err = ctypes.get_last_error()
+        print(
+            f"[shutdown-watcher] failed to open shutdown event (winerror={err})",
+            file=sys.stderr,
+        )
+        return None
+    return kernel32, handle
+
+
+def watch_windows_shutdown_event(
+    event_name: str,
+    stop_event: threading.Event,
+    *,
+    poll_timeout_ms: int = SHUTDOWN_EVENT_POLL_TIMEOUT_MS,
+    on_shutdown=request_graceful_shutdown,
+) -> None:
+    opened = _open_windows_shutdown_event(event_name)
+    if opened is None:
+        return
+    kernel32, handle = opened
+    try:
+        while not stop_event.is_set():
+            wait_result = kernel32.WaitForSingleObject(handle, poll_timeout_ms)
+            if wait_result == _WIN32_WAIT_OBJECT_0:
+                on_shutdown()
+                return
+            if wait_result == _WIN32_WAIT_TIMEOUT:
+                continue
+            if wait_result == _WIN32_WAIT_FAILED:
+                err = ctypes.get_last_error()
+                print(
+                    f"[shutdown-watcher] WaitForSingleObject failed (winerror={err})",
+                    file=sys.stderr,
+                )
+            return
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def start_windows_shutdown_watcher() -> None:
+    if sys.platform != "win32":
+        return
+    event_name = resolve_shutdown_event_name()
+    if event_name is None:
+        return
+    # Avoid leaking the desktop shutdown event name into plugin subprocesses.
+    os.environ.pop(SHUTDOWN_EVENT_ENV, None)
+
+    stop_event = threading.Event()
+    thread = threading.Thread(
+        target=watch_windows_shutdown_event,
+        args=(event_name, stop_event),
+        name="astrbot-windows-shutdown-watcher",
+        daemon=True,
+    )
+
+    def on_exit() -> None:
+        stop_event.set()
+        thread.join(timeout=SHUTDOWN_WATCHER_STOP_JOIN_TIMEOUT_SECONDS)
+
+    thread.start()
+    atexit.register(on_exit)
+
+
 def configure_runtime_core_lock_path() -> None:
     lock_path = APP_DIR / "runtime-core-lock.json"
     if lock_path.is_file():
@@ -279,11 +385,13 @@ def configure_runtime_core_lock_path() -> None:
 
 
 def main() -> None:
+    _SHUTDOWN_REQUESTED.clear()
     configure_stdio_utf8()
     configure_windows_dll_search_path()
     preload_windows_runtime_dlls()
     configure_windows_safe_default_ssl_context()
     start_startup_heartbeat()
+    start_windows_shutdown_watcher()
     configure_runtime_core_lock_path()
 
     sys.path.insert(0, str(APP_DIR))
@@ -293,7 +401,11 @@ def main() -> None:
         raise FileNotFoundError(f"Backend entrypoint not found: {main_file}")
 
     sys.argv[0] = str(main_file)
-    runpy.run_path(str(main_file), run_name="__main__")
+    try:
+        runpy.run_path(str(main_file), run_name="__main__")
+    except KeyboardInterrupt:
+        if not _SHUTDOWN_REQUESTED.is_set():
+            raise
 
 
 if __name__ == "__main__":

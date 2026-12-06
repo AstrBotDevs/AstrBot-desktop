@@ -249,5 +249,72 @@ class StartupHeartbeatTests(unittest.TestCase):
         register.assert_not_called()
 
 
+class WindowsShutdownWatcherTests(unittest.TestCase):
+    def setUp(self) -> None:
+        launch_backend._SHUTDOWN_REQUESTED.clear()
+
+    def test_watch_windows_shutdown_event_triggers_once_and_closes_handle(self) -> None:
+        kernel32 = mock.Mock()
+        kernel32.WaitForSingleObject.side_effect = [
+            launch_backend._WIN32_WAIT_TIMEOUT,
+            launch_backend._WIN32_WAIT_OBJECT_0,
+        ]
+        stop_event = launch_backend.threading.Event()
+        on_shutdown = mock.Mock()
+
+        with mock.patch.object(
+            launch_backend,
+            "_open_windows_shutdown_event",
+            return_value=(kernel32, 99),
+        ):
+            launch_backend.watch_windows_shutdown_event(
+                "Local\\AstrBotDesktopShutdown-test",
+                stop_event,
+                poll_timeout_ms=50,
+                on_shutdown=on_shutdown,
+            )
+
+        on_shutdown.assert_called_once_with()
+        kernel32.CloseHandle.assert_called_once_with(99)
+
+    def test_request_graceful_shutdown_raises_sigint_when_handler_active(self) -> None:
+        with mock.patch.object(
+            launch_backend.signal,
+            "getsignal",
+            return_value=launch_backend.signal.default_int_handler,
+        ):
+            with mock.patch.object(
+                launch_backend.signal, "raise_signal"
+            ) as raise_signal:
+                launch_backend.request_graceful_shutdown()
+
+        self.assertTrue(launch_backend._SHUTDOWN_REQUESTED.is_set())
+        raise_signal.assert_called_once_with(launch_backend.signal.SIGINT)
+
+    def test_start_windows_shutdown_watcher_pops_env_var_on_windows(self) -> None:
+        thread = mock.Mock()
+        register = mock.Mock()
+        with mock.patch.object(launch_backend.sys, "platform", "win32"):
+            with mock.patch.dict(
+                launch_backend.os.environ,
+                {launch_backend.SHUTDOWN_EVENT_ENV: "Local\\AstrBotDesktopShutdown-abc"},
+                clear=False,
+            ):
+                with mock.patch.object(
+                    launch_backend.threading, "Thread", return_value=thread
+                ):
+                    with mock.patch.object(
+                        launch_backend.atexit, "register", register
+                    ):
+                        launch_backend.start_windows_shutdown_watcher()
+                        self.assertNotIn(
+                            launch_backend.SHUTDOWN_EVENT_ENV,
+                            launch_backend.os.environ,
+                        )
+
+        thread.start.assert_called_once_with()
+        register.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()
