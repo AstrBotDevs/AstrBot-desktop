@@ -11,8 +11,8 @@ use std::{
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND,
-        ERROR_NO_MORE_FILES, FILETIME, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER,
+        ERROR_NOT_FOUND, ERROR_NO_MORE_FILES, FILETIME, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE,
     },
     System::{
         Diagnostics::ToolHelp::{
@@ -20,8 +20,8 @@ use windows_sys::Win32::{
             TH32CS_SNAPPROCESS,
         },
         Threading::{
-            GetExitCodeProcess, GetProcessTimes, OpenProcess, TerminateProcess,
-            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+            CreateEventW, GetExitCodeProcess, GetProcessTimes, OpenProcess, SetEvent,
+            TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
         },
     },
 };
@@ -49,6 +49,9 @@ pub(crate) enum ProcessProbe {
 }
 
 const FORCE_STOP_WAIT_MIN_MS: u64 = 200;
+const CHILD_EXIT_POLL_INTERVAL_MS: u64 = 50;
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_GRACEFUL_SHUTDOWN_EVENT_WAIT_MAX_MS: u64 = 5_000;
 #[cfg(target_os = "windows")]
 const WINDOWS_GRACEFUL_STOP_NONZERO_WAIT_MS: u64 = 350;
 #[cfg(target_os = "windows")]
@@ -58,16 +61,107 @@ const FORCE_STOP_WAIT_MAX_NON_WINDOWS_MS: u64 = 1_500;
 #[cfg(target_os = "windows")]
 const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Session-local Win32 manual-reset event shared with the packaged Windows backend launcher.
+///
+/// The desktop shell creates the event before spawning `launch_backend.py` and passes its
+/// unique `Local\...` name via `ASTRBOT_BACKEND_SHUTDOWN_EVENT`. Calling [`signal`] wakes
+/// the launcher's watcher thread so it can deliver `SIGINT` inside Python, giving the
+/// backend time to run plugin `terminate()`, SQLite WAL checkpoints, and log flushes before
+/// falling back to `taskkill /F`.
+#[cfg(target_os = "windows")]
+pub(crate) struct WindowsShutdownEvent {
+    handle: HANDLE,
+    name: String,
+}
+
+// Win32 event handles are thread-safe kernel objects (`SetEvent` and `CloseHandle` may be
+// called from any thread in the owning process).
+#[cfg(target_os = "windows")]
+unsafe impl Send for WindowsShutdownEvent {}
+#[cfg(target_os = "windows")]
+unsafe impl Sync for WindowsShutdownEvent {}
+
+#[cfg(target_os = "windows")]
+impl std::fmt::Debug for WindowsShutdownEvent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("WindowsShutdownEvent([redacted])")
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WindowsShutdownEvent {
+    fn drop(&mut self) {
+        close_handle(self.handle);
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsShutdownEvent {
+    pub(crate) fn create() -> io::Result<Self> {
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|error| {
+            io::Error::other(format!(
+                "failed to generate Windows shutdown event name: {error}"
+            ))
+        })?;
+        let mut name = String::with_capacity("Local\\AstrBotDesktopShutdown-".len() + 32);
+        name.push_str("Local\\AstrBotDesktopShutdown-");
+        for byte in nonce {
+            use std::fmt::Write as _;
+            let _ = write!(&mut name, "{byte:02x}");
+        }
+
+        let wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // Manual-reset, initially non-signaled, default session DACL, non-inheritable.
+        let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, wide_name.as_ptr()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let last_error = io::Error::last_os_error();
+        if last_error.raw_os_error().map(|code| code as u32) == Some(ERROR_ALREADY_EXISTS) {
+            close_handle(handle);
+            return Err(last_error);
+        }
+
+        Ok(Self { handle, name })
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) fn signal(&self) -> io::Result<()> {
+        if unsafe { SetEvent(self.handle) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn compute_windows_event_graceful_wait(timeout: Duration) -> Duration {
+    timeout.min(Duration::from_millis(
+        WINDOWS_GRACEFUL_SHUTDOWN_EVENT_WAIT_MAX_MS,
+    ))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn compute_windows_system_shutdown_graceful_wait(timeout: Duration) -> Duration {
+    timeout / 2
+}
+
 fn wait_for_child_exit(child: &mut Child, timeout: Duration) -> bool {
     let start = Instant::now();
+    let poll_interval = Duration::from_millis(CHILD_EXIT_POLL_INTERVAL_MS);
     loop {
         match child.try_wait() {
             Ok(Some(_)) => return true,
             Ok(None) => {
-                if start.elapsed() >= timeout {
+                let elapsed = start.elapsed();
+                if elapsed >= timeout {
                     return false;
                 }
-                thread::sleep(Duration::from_millis(120));
+                thread::sleep(poll_interval.min(timeout.saturating_sub(elapsed)));
             }
             Err(_) => return false,
         }
@@ -524,8 +618,40 @@ fn terminate_process_tree_native(root_pid: u32, log: &dyn Fn(&str)) {
 }
 
 #[cfg(target_os = "windows")]
-pub fn stop_child_process_for_system_shutdown<F>(
+fn force_kill_windows_process_tree<F>(
     child: &mut Child,
+    pid: u32,
+    timeout: Duration,
+    graceful_detail: &str,
+    log: F,
+) -> bool
+where
+    F: Fn(&str) + Copy,
+{
+    let pid_arg = pid.to_string();
+    let force_status = run_stop_command(
+        pid,
+        "taskkill force stop",
+        "taskkill",
+        &["/pid", &pid_arg, "/t", "/f"],
+        log,
+    );
+
+    let followup_wait = compute_followup_wait(
+        timeout,
+        Duration::from_millis(FORCE_STOP_WAIT_MAX_WINDOWS_MS),
+    );
+    log(&format!(
+        "child graceful stop timed out, force-kill issued: pid={pid}, graceful={graceful_detail}, force={force_status:?}, followup_wait_ms={}",
+        followup_wait.as_millis(),
+    ));
+    wait_for_child_exit(child, followup_wait)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn stop_child_process_for_system_shutdown<F>(
+    child: &mut Child,
+    shutdown_event: Option<&WindowsShutdownEvent>,
     timeout: Duration,
     log: F,
 ) -> bool
@@ -533,21 +659,78 @@ where
     F: Fn(&str) + Copy,
 {
     let pid = child.id();
+    let start = Instant::now();
+
+    if let Some(event) = shutdown_event {
+        let graceful_wait = compute_windows_system_shutdown_graceful_wait(timeout);
+        if !graceful_wait.is_zero() {
+            match event.signal() {
+                Ok(()) => {
+                    if wait_for_child_exit(child, graceful_wait) {
+                        log(&format!(
+                            "backend exited gracefully during Windows shutdown: pid={pid}"
+                        ));
+                        return true;
+                    }
+                }
+                Err(error) => {
+                    log(&format!(
+                        "failed to signal Windows backend shutdown event during system shutdown: pid={pid}, error={error}"
+                    ));
+                }
+            }
+        }
+    }
+
     terminate_process_tree_native(pid, &log);
-    wait_for_child_exit(child, timeout)
+    wait_for_child_exit(child, timeout.saturating_sub(start.elapsed()))
 }
 
 #[cfg(target_os = "windows")]
-pub fn stop_child_process_gracefully<F>(child: &mut Child, timeout: Duration, log: F) -> bool
+pub(crate) fn stop_child_process_gracefully<F>(
+    child: &mut Child,
+    shutdown_event: Option<&WindowsShutdownEvent>,
+    timeout: Duration,
+    log: F,
+) -> bool
 where
     F: Fn(&str) + Copy,
 {
-    // Normal Windows app exits intentionally keep the existing taskkill-based
-    // process-tree cleanup. The system-shutdown path uses native Win32
-    // termination instead so it does not launch taskkill.exe during shutdown.
     let pid = child.id();
-    let pid_arg = pid.to_string();
 
+    if let Some(event) = shutdown_event {
+        match event.signal() {
+            Ok(()) => {
+                let event_wait = compute_windows_event_graceful_wait(timeout);
+                log(&format!(
+                    "signaled Windows backend shutdown event: pid={pid}, wait_ms={}",
+                    event_wait.as_millis()
+                ));
+                if wait_for_child_exit(child, event_wait) {
+                    log(&format!(
+                        "backend exited gracefully after Windows shutdown event: pid={pid}"
+                    ));
+                    return true;
+                }
+                return force_kill_windows_process_tree(
+                    child,
+                    pid,
+                    timeout,
+                    "shutdown-event-timeout",
+                    log,
+                );
+            }
+            Err(error) => {
+                log(&format!(
+                    "failed to signal Windows backend shutdown event: pid={pid}, error={error}"
+                ));
+            }
+        }
+    }
+
+    // Fallback when no shutdown event is attached (dev/custom command or event error):
+    // keep the existing taskkill-based process-tree cleanup.
+    let pid_arg = pid.to_string();
     let graceful_status = run_stop_command(
         pid,
         "taskkill graceful stop",
@@ -569,23 +752,7 @@ where
         return true;
     }
 
-    let force_status = run_stop_command(
-        pid,
-        "taskkill force stop",
-        "taskkill",
-        &["/pid", &pid_arg, "/t", "/f"],
-        log,
-    );
-
-    let followup_wait = compute_followup_wait(
-        timeout,
-        Duration::from_millis(FORCE_STOP_WAIT_MAX_WINDOWS_MS),
-    );
-    log(&format!(
-        "child graceful stop timed out, force-kill issued: pid={pid}, graceful={graceful_status:?}, force={force_status:?}, followup_wait_ms={}",
-        followup_wait.as_millis(),
-    ));
-    wait_for_child_exit(child, followup_wait)
+    force_kill_windows_process_tree(child, pid, timeout, &format!("{graceful_status:?}"), log)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -704,6 +871,53 @@ mod tests {
         let snapshot = logs.lock().expect("lock logs");
         assert_eq!(snapshot.len(), 1);
         assert!(snapshot[0].contains("shorten graceful wait"));
+    }
+
+    #[test]
+    fn windows_event_graceful_wait_caps_timeout_at_five_seconds() {
+        assert_eq!(
+            compute_windows_event_graceful_wait(Duration::from_millis(10_000)),
+            Duration::from_millis(5_000)
+        );
+        assert_eq!(
+            compute_windows_event_graceful_wait(Duration::from_millis(3_000)),
+            Duration::from_millis(3_000)
+        );
+        assert_eq!(
+            compute_windows_system_shutdown_graceful_wait(Duration::from_millis(2_000)),
+            Duration::from_millis(1_000)
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn windows_shutdown_event_signals_session_local_handle_and_redacts_debug() {
+        use windows_sys::Win32::{
+            Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+            System::Threading::{OpenEventW, WaitForSingleObject},
+        };
+        const EVENT_SYNCHRONIZE: u32 = 0x0010_0000;
+
+        let event = WindowsShutdownEvent::create().expect("create shutdown event");
+        assert!(event.name().starts_with("Local\\AstrBotDesktopShutdown-"));
+        assert_eq!(format!("{event:?}"), "WindowsShutdownEvent([redacted])");
+
+        let wide_name: Vec<u16> = event
+            .name()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let watcher_handle = unsafe { OpenEventW(EVENT_SYNCHRONIZE, 0, wide_name.as_ptr()) };
+        assert!(!watcher_handle.is_null(), "watcher must open event by name");
+
+        let before = unsafe { WaitForSingleObject(watcher_handle, 0) };
+        assert_eq!(before, WAIT_TIMEOUT);
+
+        event.signal().expect("signal shutdown event");
+
+        let after = unsafe { WaitForSingleObject(watcher_handle, 0) };
+        close_handle(watcher_handle);
+        assert_eq!(after, WAIT_OBJECT_0);
     }
 
     fn test_identity(pid: u32, created_at: Option<u64>) -> ProcessIdentity {

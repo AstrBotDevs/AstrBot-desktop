@@ -68,6 +68,7 @@
 | `ASTRBOT_DESKTOP_SESSION_SECRET` | 桌面原生层与托管后端之间的内部会话密钥 | 每次桌面进程启动时随机生成 256 位值，仅通过子进程环境和本机回环请求传递，不落盘且不应由用户设置 |
 | `ASTRBOT_INSTALLATION_SOURCE` | 标记 AstrBot 匿名指标中的安装来源 | 打包态启动后端时写入 `desktop` |
 | `ASTRBOT_BACKEND_STARTUP_HEARTBEAT_PATH` | 桌面端写给后端启动器的 heartbeat 文件路径 | 打包态默认写到 `ASTRBOT_ROOT/data/backend-startup-heartbeat.json` |
+| `ASTRBOT_BACKEND_SHUTDOWN_EVENT` | Windows 桌面端写给打包后端启动器的会话内命名 Win32 Event 名称 | 每次在 Windows 打包态启动后端时随机生成 `Local\AstrBotDesktopShutdown-<nonce>`，用于触发后端优雅退出，启动器读取后会从子进程环境中移除 |
 
 ### Windows 内置后端的 SSL 密钥日志隔离
 

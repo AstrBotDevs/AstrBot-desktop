@@ -97,6 +97,8 @@ impl BackendState {
             append_desktop_log(&format!(
                 "backend process already exited before stop, drop stale handle: pid={pid}, status={status}"
             ));
+            #[cfg(target_os = "windows")]
+            self.clear_shutdown_event_for_pid(pid);
             *guard = None;
             return Ok(());
         }
@@ -104,11 +106,25 @@ impl BackendState {
         // Prefer the identity captured while the process was certainly alive. Re-reading it
         // here could describe a recycled PID instead of the backend this shell spawned.
         let identity = self.stop_identity(pid);
+        #[cfg(target_os = "windows")]
+        let shutdown_event = self.take_shutdown_event(pid);
         let graceful = {
             let Some(child) = guard.as_mut() else {
                 return Ok(());
             };
-            process_control::stop_child_process_gracefully(child, timeout, append_desktop_log)
+            #[cfg(target_os = "windows")]
+            {
+                process_control::stop_child_process_gracefully(
+                    child,
+                    shutdown_event.as_ref(),
+                    timeout,
+                    append_desktop_log,
+                )
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                process_control::stop_child_process_gracefully(child, timeout, append_desktop_log)
+            }
         };
 
         if graceful {
@@ -141,6 +157,47 @@ impl BackendState {
     }
 
     #[cfg(target_os = "windows")]
+    pub(crate) fn record_shutdown_event(
+        &self,
+        pid: u32,
+        event: Option<process_control::WindowsShutdownEvent>,
+    ) {
+        match self.shutdown_event.lock() {
+            Ok(mut guard) => *guard = event.map(|event| (pid, event)),
+            Err(error) => append_desktop_log(&format!(
+                "backend shutdown event lock poisoned on spawn: pid={pid}, error={error}"
+            )),
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn take_shutdown_event(&self, pid: u32) -> Option<process_control::WindowsShutdownEvent> {
+        match self.shutdown_event.lock() {
+            Ok(mut guard) => {
+                if guard
+                    .as_ref()
+                    .is_some_and(|(recorded_pid, _)| *recorded_pid == pid)
+                {
+                    guard.take().map(|(_, event)| event)
+                } else {
+                    None
+                }
+            }
+            Err(error) => {
+                append_desktop_log(&format!(
+                    "backend shutdown event lock poisoned on stop: pid={pid}, error={error}"
+                ));
+                None
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn clear_shutdown_event_for_pid(&self, pid: u32) {
+        let _ = self.take_shutdown_event(pid);
+    }
+
+    #[cfg(target_os = "windows")]
     pub(crate) fn stop_backend_for_system_shutdown(&self, timeout: Duration) -> Result<(), String> {
         self.stop_backend_log_rotation_worker();
         let mut guard = self
@@ -151,11 +208,13 @@ impl BackendState {
         let Some(child) = guard.as_mut() else {
             return Ok(());
         };
+        let shutdown_event = self.take_shutdown_event(child.id());
 
         // System shutdown is time critical, so unlike the restart flow it does not spend
         // extra time confirming the exit; the OS is about to terminate everything anyway.
         if process_control::stop_child_process_for_system_shutdown(
             child,
+            shutdown_event.as_ref(),
             timeout,
             append_desktop_log,
         ) {
@@ -272,6 +331,8 @@ impl BackendState {
                 // whose `try_wait` returns `Some` instantly, and the restart flow would
                 // read that as "backend already stopped" while the PID may already have
                 // been recycled by an unrelated process.
+                #[cfg(target_os = "windows")]
+                self.clear_shutdown_event_for_pid(child_pid);
                 *guard = None;
                 false
             }
