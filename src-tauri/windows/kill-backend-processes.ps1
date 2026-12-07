@@ -180,6 +180,153 @@ function Get-PythonScriptPath {
     return $null
 }
 
+function Test-IsPythonCommandName {
+    param(
+        [Parameter(Mandatory = $false)]
+        [string]$ExecutableToken
+    )
+
+    if ([string]::IsNullOrWhiteSpace($ExecutableToken)) {
+        return $false
+    }
+
+    $trimmed = $ExecutableToken.Trim()
+    try {
+        $leaf = [System.IO.Path]::GetFileName($trimmed).ToLowerInvariant()
+    } catch {
+        return $false
+    }
+
+    return $leaf -in @("python", "python.exe", "pythonw", "pythonw.exe", "python3", "python3.exe", "py", "py.exe")
+}
+
+function Resolve-RelativePathUnderRoot {
+    param(
+        [Parameter(Mandatory = $false)]
+        [string]$BaseDir,
+        [Parameter(Mandatory = $false)]
+        [string]$RelativePath
+    )
+
+    if ([string]::IsNullOrWhiteSpace($BaseDir) -or [string]::IsNullOrWhiteSpace($RelativePath)) {
+        return $null
+    }
+
+    $trimmed = $RelativePath.Trim()
+    if ([System.IO.Path]::IsPathRooted($trimmed) -or $trimmed -match '^[a-zA-Z]:') {
+        return $null
+    }
+
+    $segments = @($trimmed -split '[\\/]')
+    if ($segments.Count -eq 0) {
+        return $null
+    }
+
+    foreach ($segment in $segments) {
+        if ([string]::IsNullOrEmpty($segment) -or $segment -eq '.' -or $segment -eq '..') {
+            return $null
+        }
+    }
+
+    $normalizedBase = ConvertTo-NormalizedPath -PathValue $BaseDir
+    if ([string]::IsNullOrWhiteSpace($normalizedBase)) {
+        return $null
+    }
+
+    $combined = [System.IO.Path]::Combine($normalizedBase, ($segments -join [string][char]92))
+    $normalized = ConvertTo-NormalizedPath -PathValue $combined
+    if ([string]::IsNullOrWhiteSpace($normalized)) {
+        return $null
+    }
+
+    $baseSep = $normalizedBase + [string][char]92
+    if (-not (Test-IsUnderInstallRoot -PathValue $normalized -installRoot $normalizedBase -installRootWithSep $baseSep)) {
+        return $null
+    }
+
+    return $normalized
+}
+
+function Get-AllowedBackendScriptPaths {
+    param(
+        [Parameter(Mandatory = $false)]
+        [string]$installRoot = $script:installRoot,
+        [Parameter(Mandatory = $false)]
+        [string]$BackendCmd = $env:ASTRBOT_BACKEND_CMD,
+        [Parameter(Mandatory = $false)]
+        [string]$BackendCwd = $env:ASTRBOT_BACKEND_CWD
+    )
+
+    if ([string]::IsNullOrWhiteSpace($installRoot)) {
+        return @()
+    }
+
+    $normalizedRoot = ConvertTo-NormalizedPath -PathValue $installRoot
+    if ([string]::IsNullOrWhiteSpace($normalizedRoot)) {
+        return @()
+    }
+
+    $allowed = New-Object System.Collections.Generic.List[string]
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+    $addAllowed = {
+        param([string]$CandidatePath)
+        if (-not [string]::IsNullOrWhiteSpace($CandidatePath) -and $seen.Add($CandidatePath)) {
+            $allowed.Add($CandidatePath)
+        }
+    }
+
+    $backendDirs = @(
+        [System.IO.Path]::Combine($normalizedRoot, "backend"),
+        [System.IO.Path]::Combine([System.IO.Path]::Combine([System.IO.Path]::Combine($normalizedRoot, "_up_"), "resources"), "backend")
+    )
+
+    foreach ($backendDir in $backendDirs) {
+        $defaultEntry = ConvertTo-NormalizedPath -PathValue ([System.IO.Path]::Combine($backendDir, "launch_backend.py"))
+        & $addAllowed $defaultEntry
+
+        $manifestPath = [System.IO.Path]::Combine($backendDir, "runtime-manifest.json")
+        if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+            try {
+                $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($null -ne $manifest -and ($manifest.PSObject.Properties.Name -contains 'entrypoint') -and ($manifest.entrypoint -is [string])) {
+                    $manifestEntry = Resolve-RelativePathUnderRoot -BaseDir $backendDir -RelativePath $manifest.entrypoint
+                    & $addAllowed $manifestEntry
+                }
+            } catch {
+                # Ignore unreadable or malformed runtime-manifest.json and fall back to default packaged paths.
+            }
+        }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($BackendCmd)) {
+        $cmdArgs = @(Split-CommandLineArguments -CommandLine $BackendCmd)
+        if ($cmdArgs.Count -ge 2 -and (Test-IsPythonCommandName -ExecutableToken $cmdArgs[0])) {
+            $cmdScript = Get-PythonScriptPath -Arguments $cmdArgs
+            if (-not [string]::IsNullOrWhiteSpace($cmdScript)) {
+                $resolvedCmdScript = ConvertTo-NormalizedPath -PathValue $cmdScript
+                if ([string]::IsNullOrWhiteSpace($resolvedCmdScript)) {
+                    $relativeBase = if (-not [string]::IsNullOrWhiteSpace($BackendCwd)) {
+                        ConvertTo-NormalizedPath -PathValue $BackendCwd
+                    } else {
+                        $normalizedRoot
+                    }
+                    if (-not [string]::IsNullOrWhiteSpace($relativeBase)) {
+                        try {
+                            $resolvedCmdScript = ConvertTo-NormalizedPath -PathValue ([System.IO.Path]::Combine($relativeBase, $cmdScript))
+                        } catch {
+                            $resolvedCmdScript = $null
+                        }
+                    }
+                }
+                & $addAllowed $resolvedCmdScript
+            }
+        }
+    }
+
+    return $allowed.ToArray()
+}
+
 function Test-IsTargetBackendProcess {
     param(
         [Parameter(Mandatory = $false)]
@@ -191,7 +338,9 @@ function Test-IsTargetBackendProcess {
         [Parameter(Mandatory = $false)]
         [string]$installRoot = $script:installRoot,
         [Parameter(Mandatory = $false)]
-        [string]$installRootWithSep = $script:installRootWithSep
+        [string]$installRootWithSep = $script:installRootWithSep,
+        [Parameter(Mandatory = $false)]
+        [string[]]$AllowedScriptPaths
     )
 
     if ([string]::IsNullOrWhiteSpace($ProcessName) -or [string]::IsNullOrWhiteSpace($installRoot)) {
@@ -208,9 +357,14 @@ function Test-IsTargetBackendProcess {
     $argsList = @(Split-CommandLineArguments -CommandLine $CommandLine)
     $commandExePath = if ($argsList.Count -gt 0) { $argsList[0] } else { $null }
 
-    $exeUnderInstallRoot = (Test-IsUnderInstallRoot -PathValue $ExecutablePath -installRoot $installRoot -installRootWithSep $installRootWithSep) -or
-        (Test-IsUnderInstallRoot -PathValue $commandExePath -installRoot $installRoot -installRootWithSep $installRootWithSep)
-    if (-not $exeUnderInstallRoot) {
+    # When ExecutablePath is reported by the OS, strictly require it to be under
+    # the install root; only fall back to argv[0] when ExecutablePath is absent.
+    $effectiveExePath = if (-not [string]::IsNullOrWhiteSpace($ExecutablePath)) {
+        $ExecutablePath
+    } else {
+        $commandExePath
+    }
+    if (-not (Test-IsUnderInstallRoot -PathValue $effectiveExePath -installRoot $installRoot -installRootWithSep $installRootWithSep)) {
         return $false
     }
 
@@ -218,9 +372,11 @@ function Test-IsTargetBackendProcess {
         return $true
     }
 
-    # For python.exe / pythonw.exe, strictly require the launched script to be
-    # launch_backend.py under the current install root so pytest, plugin child
-    # processes, or unrelated tools using the bundled Python are never killed.
+    # For python.exe / pythonw.exe, strictly require the launched script to match
+    # a configured packaged/managed backend entrypoint path (default launch_backend.py
+    # under direct or updater-staging backend dirs, runtime-manifest.json entrypoint,
+    # or ASTRBOT_BACKEND_CMD script) so unrelated helpers or same-named scripts are
+    # never killed.
     $scriptPath = Get-PythonScriptPath -Arguments $argsList
     if ([string]::IsNullOrWhiteSpace($scriptPath)) {
         return $false
@@ -231,11 +387,164 @@ function Test-IsTargetBackendProcess {
         return $false
     }
 
-    if (-not (Test-IsUnderInstallRoot -PathValue $normalizedScript -installRoot $installRoot -installRootWithSep $installRootWithSep)) {
+    if ($null -eq $AllowedScriptPaths) {
+        $AllowedScriptPaths = @(Get-AllowedBackendScriptPaths -installRoot $installRoot)
+    }
+
+    foreach ($allowedPath in $AllowedScriptPaths) {
+        if (-not [string]::IsNullOrWhiteSpace($allowedPath) -and $normalizedScript -ieq $allowedPath) {
+            return $true
+        }
+    }
+
+    return $false
+}
+
+function Test-ProcessIdentityMatches {
+    param(
+        [Parameter(Mandatory = $true)]
+        [int]$ExpectedProcessId,
+        [Parameter(Mandatory = $false)]
+        [string]$ExpectedName,
+        [Parameter(Mandatory = $false)]
+        $ExpectedCreationDate,
+        [Parameter(Mandatory = $false)]
+        [string]$ExpectedExecutablePath,
+        [Parameter(Mandatory = $false)]
+        [string]$ExpectedCommandLine,
+        [Parameter(Mandatory = $false)]
+        $CurrentProcess
+    )
+
+    if ($null -eq $CurrentProcess -or [int]$CurrentProcess.ProcessId -ne $ExpectedProcessId) {
         return $false
     }
 
-    return [System.IO.Path]::GetFileName($normalizedScript) -ieq "launch_backend.py"
+    if ([string]::IsNullOrWhiteSpace($ExpectedName) -or ($CurrentProcess.Name -ine $ExpectedName)) {
+        return $false
+    }
+
+    if ($null -eq $ExpectedCreationDate -or $null -eq $CurrentProcess.CreationDate) {
+        return $false
+    }
+
+    try {
+        $expectedUtc = ([datetime]$ExpectedCreationDate).ToUniversalTime()
+        $currentUtc = ([datetime]$CurrentProcess.CreationDate).ToUniversalTime()
+        if ([Math]::Abs(($currentUtc - $expectedUtc).TotalMilliseconds) -gt 10) {
+            return $false
+        }
+    } catch {
+        return $false
+    }
+
+    $hasExpectedExe = -not [string]::IsNullOrWhiteSpace($ExpectedExecutablePath)
+    $hasCurrentExe = -not [string]::IsNullOrWhiteSpace($CurrentProcess.ExecutablePath)
+    if ($hasExpectedExe -ne $hasCurrentExe) {
+        return $false
+    }
+    if ($hasExpectedExe) {
+        $normExpectedExe = ConvertTo-NormalizedPath -PathValue $ExpectedExecutablePath
+        $normCurrentExe = ConvertTo-NormalizedPath -PathValue $CurrentProcess.ExecutablePath
+        if ([string]::IsNullOrWhiteSpace($normExpectedExe) -or $normExpectedExe -ine $normCurrentExe) {
+            return $false
+        }
+    }
+
+    $expectedCmd = if ($null -ne $ExpectedCommandLine) { $ExpectedCommandLine } else { "" }
+    $currentCmd = if ($null -ne $CurrentProcess.CommandLine) { $CurrentProcess.CommandLine } else { "" }
+    return $expectedCmd -ieq $currentCmd
+}
+
+function Stop-VerifiedTargetProcess {
+    param(
+        [Parameter(Mandatory = $true)]
+        [int]$ProcessId,
+        [Parameter(Mandatory = $false)]
+        [string]$ProcessName,
+        [Parameter(Mandatory = $false)]
+        $CreationDate,
+        [Parameter(Mandatory = $false)]
+        [string]$ExecutablePath,
+        [Parameter(Mandatory = $false)]
+        [string]$CommandLine,
+        [Parameter(Mandatory = $false)]
+        [string]$installRoot = $script:installRoot,
+        [Parameter(Mandatory = $false)]
+        [string]$installRootWithSep = $script:installRootWithSep,
+        [Parameter(Mandatory = $false)]
+        [string[]]$AllowedScriptPaths
+    )
+
+    if ($null -eq $CreationDate) {
+        return $false
+    }
+
+    $liveProc = $null
+    try {
+        $liveProc = [System.Diagnostics.Process]::GetProcessById($ProcessId)
+    } catch {
+        return $false
+    }
+
+    try {
+        # Open the native process handle before identity checks so Kill() operates
+        # on the verified OS process object rather than reopening by PID.
+        try {
+            $null = $liveProc.Handle
+        } catch {
+            # Continue with StartTime + CIM identity verification if full handle access is unavailable.
+        }
+
+        if ($liveProc.HasExited) {
+            return $false
+        }
+
+        try {
+            $expectedUtc = ([datetime]$CreationDate).ToUniversalTime()
+            $liveStartUtc = $liveProc.StartTime.ToUniversalTime()
+            if ([Math]::Abs(($liveStartUtc - $expectedUtc).TotalMilliseconds) -gt 1000) {
+                return $false
+            }
+        } catch {
+            return $false
+        }
+
+        $liveCim = Get-CimInstance Win32_Process -Filter "ProcessId = $ProcessId" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not (Test-ProcessIdentityMatches `
+                -ExpectedProcessId $ProcessId `
+                -ExpectedName $ProcessName `
+                -ExpectedCreationDate $CreationDate `
+                -ExpectedExecutablePath $ExecutablePath `
+                -ExpectedCommandLine $CommandLine `
+                -CurrentProcess $liveCim)) {
+            return $false
+        }
+
+        if (-not (Test-IsTargetBackendProcess `
+                -ProcessName $liveCim.Name `
+                -ExecutablePath $liveCim.ExecutablePath `
+                -CommandLine $liveCim.CommandLine `
+                -installRoot $installRoot `
+                -installRootWithSep $installRootWithSep `
+                -AllowedScriptPaths $AllowedScriptPaths)) {
+            return $false
+        }
+
+        if ($liveProc.HasExited) {
+            return $false
+        }
+
+        Write-Output "[astrbot-installer] stopping process: pid=$ProcessId"
+        $liveProc.Kill()
+        return $true
+    } catch {
+        return $false
+    } finally {
+        if ($null -ne $liveProc) {
+            $liveProc.Dispose()
+        }
+    }
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
@@ -253,6 +562,7 @@ if ($MyInvocation.InvocationName -ne '.') {
     $script:installRoot = $installRootRaw
     $script:installRootWithSep = $script:installRoot + [string][char]92
     $currentPid = $PID
+    $allowedScriptPaths = @(Get-AllowedBackendScriptPaths -installRoot $script:installRoot)
     Write-Output "[astrbot-installer] install root: $script:installRoot"
 
     $nameFilter = ($targetProcessNames | ForEach-Object { "Name='$_'" }) -join " OR "
@@ -268,12 +578,23 @@ if ($MyInvocation.InvocationName -ne '.') {
                 -ExecutablePath $_.ExecutablePath `
                 -CommandLine $_.CommandLine `
                 -installRoot $script:installRoot `
-                -installRootWithSep $script:installRootWithSep
+                -installRootWithSep $script:installRootWithSep `
+                -AllowedScriptPaths $allowedScriptPaths
 
             if ($shouldStop) {
                 Write-Output "[astrbot-installer] matched process: pid=$($_.ProcessId) name=$($_.Name) exe=$($_.ExecutablePath)"
-                Write-Output "[astrbot-installer] stopping process: pid=$($_.ProcessId)"
-                Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+                $stopped = Stop-VerifiedTargetProcess `
+                    -ProcessId $_.ProcessId `
+                    -ProcessName $_.Name `
+                    -CreationDate $_.CreationDate `
+                    -ExecutablePath $_.ExecutablePath `
+                    -CommandLine $_.CommandLine `
+                    -installRoot $script:installRoot `
+                    -installRootWithSep $script:installRootWithSep `
+                    -AllowedScriptPaths $allowedScriptPaths
+                if (-not $stopped) {
+                    Write-Output "[astrbot-installer] skipped stopping process after identity recheck: pid=$($_.ProcessId)"
+                }
             }
         }
 }

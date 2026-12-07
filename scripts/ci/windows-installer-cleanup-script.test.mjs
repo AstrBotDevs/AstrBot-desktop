@@ -1,7 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const scriptPath = new URL('../../src-tauri/windows/kill-backend-processes.ps1', import.meta.url);
@@ -86,13 +88,18 @@ test('windows cleanup script only matches processes under the provided install r
   assert.match(source, /\$normalized\.StartsWith\(\$installRootWithSep/);
 });
 
-test('windows cleanup script requires python processes to run install-root launch_backend.py and normalizes extended paths', async () => {
+test('windows cleanup script matches configured backend entrypoints, normalizes extended paths, and revalidates PIDs', async () => {
   const source = await readFile(scriptPath, 'utf8');
 
   assert.match(source, /function Test-IsTargetBackendProcess/);
   assert.match(source, /function Get-PythonScriptPath/);
+  assert.match(source, /function Get-AllowedBackendScriptPaths/);
+  assert.match(source, /function Test-ProcessIdentityMatches/);
+  assert.match(source, /function Stop-VerifiedTargetProcess/);
   assert.match(source, /\\\\\?\\/);
   assert.match(source, /launch_backend\.py/);
+  assert.match(source, /runtime-manifest\.json/);
+  assert.match(source, /ASTRBOT_BACKEND_CMD/);
 });
 
 if (process.platform === 'win32') {
@@ -137,6 +144,38 @@ if (process.platform === 'win32') {
         cmd: '"D:\\AstrBot\\astrbot-desktop-tauri.exe"',
         expect: true,
         label: 'desktop shell binary',
+      },
+      {
+        root: 'D:\\AstrBot',
+        name: 'python.exe',
+        exe: 'C:\\Python312\\python.exe',
+        cmd: '"D:\\AstrBot\\backend\\python\\python.exe" "D:\\AstrBot\\backend\\launch_backend.py"',
+        expect: false,
+        label: 'external executable path with in-root command line',
+      },
+      {
+        root: 'D:\\AstrBot',
+        name: 'astrbot.exe',
+        exe: 'C:\\Other\\astrbot.exe',
+        cmd: '"D:\\AstrBot\\astrbot.exe"',
+        expect: false,
+        label: 'external desktop binary with in-root argv0',
+      },
+      {
+        root: 'D:\\AstrBot',
+        name: 'python.exe',
+        exe: 'D:\\AstrBot\\backend\\python\\python.exe',
+        cmd: '"D:\\AstrBot\\backend\\python\\python.exe" "D:\\AstrBot\\plugins\\helper\\launch_backend.py"',
+        expect: false,
+        label: 'other same-named launch_backend.py inside install root',
+      },
+      {
+        root: 'D:\\AstrBot',
+        name: 'python.exe',
+        exe: 'D:\\AstrBot\\backend\\python\\python.exe',
+        cmd: '"D:\\AstrBot\\backend\\python\\python.exe" "D:\\AstrBot\\backend\\nested\\launch_backend.py"',
+        expect: false,
+        label: 'nested same-named launch_backend.py under backend dir',
       },
       {
         root: 'D:\\AstrBot',
@@ -211,7 +250,8 @@ if (process.platform === 'win32') {
       foreach ($c in $cases) {
         $root = $c.root
         $rootSep = $root + '\\'
-        $actual = Test-IsTargetBackendProcess -ProcessName $c.name -ExecutablePath $c.exe -CommandLine $c.cmd -installRoot $root -installRootWithSep $rootSep
+        $allowed = @(Get-AllowedBackendScriptPaths -installRoot $root -BackendCmd '' -BackendCwd '')
+        $actual = Test-IsTargetBackendProcess -ProcessName $c.name -ExecutablePath $c.exe -CommandLine $c.cmd -installRoot $root -installRootWithSep $rootSep -AllowedScriptPaths $allowed
         if ($actual -ne [bool]$c.expect) {
           $failures += "$($c.label): expected=$($c.expect) actual=$actual"
         }
@@ -228,6 +268,93 @@ if (process.platform === 'win32') {
       { encoding: 'utf8', input: JSON.stringify(cases) }
     );
     assert.match(output, new RegExp(`PASS:${cases.length}`));
+  });
+
+  test('windows cleanup script honors manifest/ASTRBOT_BACKEND_CMD entrypoints and rejects reused PIDs', async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), 'astrbot-cleanup-test-'));
+    try {
+      const directBackend = join(tempRoot, 'backend');
+      const stagingBackend = join(tempRoot, '_up_', 'resources', 'backend');
+      await mkdir(directBackend, { recursive: true });
+      await mkdir(stagingBackend, { recursive: true });
+      await writeFile(
+        join(directBackend, 'runtime-manifest.json'),
+        JSON.stringify({ entrypoint: 'custom/start_backend.py' }),
+        'utf8'
+      );
+      await writeFile(
+        join(stagingBackend, 'runtime-manifest.json'),
+        JSON.stringify({ entrypoint: '../outside_escape.py' }),
+        'utf8'
+      );
+
+      const escapedScript = scriptFilePath.replace(/'/g, "''");
+      const escapedRoot = tempRoot.replace(/'/g, "''");
+      const psCommand = `
+        . '${escapedScript}'
+        $root = '${escapedRoot}'
+        $rootSep = $root + '\\'
+        $pyExe = Join-Path $root 'backend\\python\\python.exe'
+        $manifestScript = Join-Path $root 'backend\\custom\\start_backend.py'
+        $escapedScriptPath = Join-Path $root '_up_\\resources\\outside_escape.py'
+        $envCmdScript = Join-Path $root 'backend\\env_backend.py'
+
+        $allowedManifest = @(Get-AllowedBackendScriptPaths -installRoot $root -BackendCmd '' -BackendCwd '')
+        if (-not (Test-IsTargetBackendProcess -ProcessName 'python.exe' -ExecutablePath $pyExe -CommandLine ('"' + $pyExe + '" "' + $manifestScript + '"') -installRoot $root -installRootWithSep $rootSep -AllowedScriptPaths $allowedManifest)) {
+          throw 'manifest entrypoint should match'
+        }
+        if (Test-IsTargetBackendProcess -ProcessName 'python.exe' -ExecutablePath $pyExe -CommandLine ('"' + $pyExe + '" "' + $escapedScriptPath + '"') -installRoot $root -installRootWithSep $rootSep -AllowedScriptPaths $allowedManifest) {
+          throw 'traversal manifest entrypoint must be rejected'
+        }
+
+        $backendCmd = '"' + $pyExe + '" -u "' + $envCmdScript + '" --port 6185'
+        $allowedEnv = @(Get-AllowedBackendScriptPaths -installRoot $root -BackendCmd $backendCmd -BackendCwd '')
+        if (-not (Test-IsTargetBackendProcess -ProcessName 'python.exe' -ExecutablePath $pyExe -CommandLine $backendCmd -installRoot $root -installRootWithSep $rootSep -AllowedScriptPaths $allowedEnv)) {
+          throw 'ASTRBOT_BACKEND_CMD custom script should match'
+        }
+
+        $created = [datetime]'2026-12-07T10:00:00.123456Z'
+        $sameProc = [pscustomobject]@{
+          ProcessId = 4321
+          Name = 'python.exe'
+          CreationDate = $created
+          ExecutablePath = $pyExe
+          CommandLine = $backendCmd
+        }
+        if (-not (Test-ProcessIdentityMatches -ExpectedProcessId 4321 -ExpectedName 'python.exe' -ExpectedCreationDate $created -ExpectedExecutablePath $pyExe -ExpectedCommandLine $backendCmd -CurrentProcess $sameProc)) {
+          throw 'matching process identity should succeed'
+        }
+        $reusedProc = [pscustomobject]@{
+          ProcessId = 4321
+          Name = 'python.exe'
+          CreationDate = $created.AddSeconds(5)
+          ExecutablePath = $pyExe
+          CommandLine = $backendCmd
+        }
+        if (Test-ProcessIdentityMatches -ExpectedProcessId 4321 -ExpectedName 'python.exe' -ExpectedCreationDate $created -ExpectedExecutablePath $pyExe -ExpectedCommandLine $backendCmd -CurrentProcess $reusedProc) {
+          throw 'reused PID with newer CreationDate must be rejected'
+        }
+        $differentExe = [pscustomobject]@{
+          ProcessId = 4321
+          Name = 'python.exe'
+          CreationDate = $created
+          ExecutablePath = 'C:\\Python312\\python.exe'
+          CommandLine = $backendCmd
+        }
+        if (Test-ProcessIdentityMatches -ExpectedProcessId 4321 -ExpectedName 'python.exe' -ExpectedCreationDate $created -ExpectedExecutablePath $pyExe -ExpectedCommandLine $backendCmd -CurrentProcess $differentExe) {
+          throw 'different ExecutablePath must be rejected'
+        }
+        Write-Output 'PASS:EXTENDED'
+      `;
+      const output = execFileSync(
+        'powershell.exe',
+        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psCommand],
+        { encoding: 'utf8' }
+      );
+      assert.match(output, /PASS:EXTENDED/);
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
   });
 }
 
