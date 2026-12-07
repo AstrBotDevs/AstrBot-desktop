@@ -290,14 +290,61 @@ def resolve_shutdown_event_name() -> str | None:
     return raw
 
 
-def request_graceful_shutdown() -> None:
-    _SHUTDOWN_REQUESTED.set()
+def _raise_keyboard_interrupt_signal_handler(_signum: int, _frame: object) -> None:
+    raise KeyboardInterrupt
+
+
+def _install_windows_shutdown_signal_handler() -> None:
+    sigbreak = getattr(signal, "SIGBREAK", None)
+    if sigbreak is None:
+        return
     try:
-        if signal.getsignal(signal.SIGINT) not in (signal.SIG_IGN, signal.SIG_DFL):
-            signal.raise_signal(signal.SIGINT)
-            return
+        if signal.getsignal(sigbreak) in (signal.SIG_DFL, signal.SIG_IGN):
+            signal.signal(sigbreak, _raise_keyboard_interrupt_signal_handler)
     except Exception:
         pass
+
+
+def _inject_main_thread_keyboard_interrupt() -> bool:
+    main_tid = threading.main_thread().ident
+    if main_tid is None:
+        return False
+    set_async_exc = ctypes.pythonapi.PyThreadState_SetAsyncExc
+    set_async_exc.argtypes = [ctypes.c_ulong, ctypes.py_object]
+    set_async_exc.restype = ctypes.c_int
+    modified = set_async_exc(ctypes.c_ulong(main_tid), ctypes.py_object(KeyboardInterrupt))
+    if modified == 1:
+        return True
+    if modified > 1:
+        # Roll back if more than one thread state was unexpectedly modified.
+        set_async_exc(ctypes.c_ulong(main_tid), None)
+    return False
+
+
+def request_graceful_shutdown() -> None:
+    _SHUTDOWN_REQUESTED.set()
+    # Prefer an active callable signal handler: SIGINT first, then Windows SIGBREAK
+    # (installed by this launcher on startup so SIG_IGN on SIGINT cannot block shutdown),
+    # then a backend-installed callable SIGTERM handler.
+    candidate_signals: list[int] = [signal.SIGINT]
+    sigbreak = getattr(signal, "SIGBREAK", None)
+    if sigbreak is not None:
+        candidate_signals.append(sigbreak)
+    sigterm = getattr(signal, "SIGTERM", None)
+    if sigterm is not None:
+        candidate_signals.append(sigterm)
+
+    for signum in candidate_signals:
+        try:
+            handler = signal.getsignal(signum)
+            if handler not in (signal.SIG_IGN, signal.SIG_DFL) and callable(handler):
+                signal.raise_signal(signum)
+                return
+        except Exception:
+            continue
+
+    if _inject_main_thread_keyboard_interrupt():
+        return
     _thread.interrupt_main()
 
 
@@ -361,6 +408,7 @@ def start_windows_shutdown_watcher() -> None:
         return
     # Avoid leaking the desktop shutdown event name into plugin subprocesses.
     os.environ.pop(SHUTDOWN_EVENT_ENV, None)
+    _install_windows_shutdown_signal_handler()
 
     stop_event = threading.Event()
     thread = threading.Thread(
@@ -391,17 +439,17 @@ def main() -> None:
     preload_windows_runtime_dlls()
     configure_windows_safe_default_ssl_context()
     start_startup_heartbeat()
-    start_windows_shutdown_watcher()
-    configure_runtime_core_lock_path()
-
-    sys.path.insert(0, str(APP_DIR))
-
-    main_file = APP_DIR / "main.py"
-    if not main_file.is_file():
-        raise FileNotFoundError(f"Backend entrypoint not found: {main_file}")
-
-    sys.argv[0] = str(main_file)
     try:
+        start_windows_shutdown_watcher()
+        configure_runtime_core_lock_path()
+
+        sys.path.insert(0, str(APP_DIR))
+
+        main_file = APP_DIR / "main.py"
+        if not main_file.is_file():
+            raise FileNotFoundError(f"Backend entrypoint not found: {main_file}")
+
+        sys.argv[0] = str(main_file)
         runpy.run_path(str(main_file), run_name="__main__")
     except KeyboardInterrupt:
         if not _SHUTDOWN_REQUESTED.is_set():

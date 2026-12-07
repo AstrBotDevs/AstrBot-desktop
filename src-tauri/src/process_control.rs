@@ -1,6 +1,8 @@
 #[cfg(any(target_os = "windows", test))]
 use std::collections::{HashMap, HashSet};
 #[cfg(target_os = "windows")]
+use std::os::windows::io::AsRawHandle;
+#[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 use std::{
     io,
@@ -11,8 +13,9 @@ use std::{
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER,
-        ERROR_NOT_FOUND, ERROR_NO_MORE_FILES, FILETIME, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+        CloseHandle, SetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
+        ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND, ERROR_NO_MORE_FILES, FILETIME, HANDLE,
+        INVALID_HANDLE_VALUE, STILL_ACTIVE,
     },
     System::{
         Diagnostics::ToolHelp::{
@@ -111,7 +114,14 @@ impl WindowsShutdownEvent {
             let _ = write!(&mut name, "{byte:02x}");
         }
 
+        Self::create_named(name)
+    }
+
+    fn create_named(name: String) -> io::Result<Self> {
         let wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // Clear any stale thread LastError before CreateEventW so a pre-existing
+        // ERROR_ALREADY_EXISTS cannot masquerade as a name collision on a new event.
+        unsafe { SetLastError(0) };
         // Manual-reset, initially non-signaled, default session DACL, non-inheritable.
         let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, wide_name.as_ptr()) };
         if handle.is_null() {
@@ -253,7 +263,7 @@ fn close_handle(handle: HANDLE) {
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn collect_descendant_processes(root_pid: u32, entries: &[(u32, u32)]) -> Vec<u32> {
+fn collect_strict_descendants_from_roots(root_pids: &[u32], entries: &[(u32, u32)]) -> Vec<u32> {
     let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
     for (pid, parent_pid) in entries {
         children_by_parent
@@ -262,26 +272,43 @@ fn collect_descendant_processes(root_pid: u32, entries: &[(u32, u32)]) -> Vec<u3
             .push(*pid);
     }
 
-    let mut tree = Vec::new();
-    let mut discovered = HashSet::from([root_pid]);
-    let mut stack = vec![root_pid];
+    let mut descendants = Vec::new();
+    let mut discovered: HashSet<u32> = root_pids.iter().copied().collect();
+    let mut stack: Vec<u32> = root_pids.to_vec();
     while let Some(parent_pid) = stack.pop() {
         let Some(children) = children_by_parent.get(&parent_pid) else {
             continue;
         };
         for pid in children {
             if discovered.insert(*pid) {
-                tree.push(*pid);
+                descendants.push(*pid);
                 stack.push(*pid);
             }
         }
     }
+    descendants
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn collect_descendant_processes(root_pid: u32, entries: &[(u32, u32)]) -> Vec<u32> {
+    let mut tree = collect_strict_descendants_from_roots(&[root_pid], entries);
     tree.push(root_pid);
     tree
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn is_plausible_descendant_creation_time(
+    root_created_at: Option<u64>,
+    descendant_created_at: Option<u64>,
+) -> bool {
+    match (root_created_at, descendant_created_at) {
+        (Some(root_ts), Some(desc_ts)) => desc_ts >= root_ts,
+        _ => true,
+    }
+}
+
 #[cfg(target_os = "windows")]
-fn snapshot_process_tree(root_pid: u32) -> io::Result<Vec<u32>> {
+fn snapshot_process_parent_pairs() -> io::Result<Vec<(u32, u32)>> {
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
@@ -312,6 +339,12 @@ fn snapshot_process_tree(root_pid: u32) -> io::Result<Vec<u32>> {
     }
     close_handle(snapshot);
 
+    Ok(entries)
+}
+
+#[cfg(target_os = "windows")]
+fn snapshot_process_tree(root_pid: u32) -> io::Result<Vec<u32>> {
+    let entries = snapshot_process_parent_pairs()?;
     Ok(collect_descendant_processes(root_pid, &entries))
 }
 
@@ -595,6 +628,191 @@ fn is_expected_shutdown_termination_error(error: &io::Error) -> bool {
 }
 
 #[cfg(target_os = "windows")]
+fn terminate_process_identity_windows(identity: ProcessIdentity) -> io::Result<()> {
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+            0,
+            identity.pid,
+        )
+    };
+    if handle.is_null() {
+        let error = io::Error::last_os_error();
+        if is_expected_shutdown_termination_error(&error) {
+            return Ok(());
+        }
+        return Err(error);
+    }
+
+    let mut exit_code: u32 = 0;
+    if unsafe { GetExitCodeProcess(handle, &mut exit_code) } != 0
+        && exit_code != STILL_ACTIVE as u32
+    {
+        close_handle(handle);
+        return Ok(());
+    }
+
+    if let Some(expected_created_at) = identity.created_at {
+        if let Some(actual_created_at) = process_creation_time(handle) {
+            if actual_created_at != expected_created_at {
+                close_handle(handle);
+                return Ok(());
+            }
+        }
+    }
+
+    let result = unsafe { TerminateProcess(handle, 1) };
+    let error = if result == 0 {
+        Some(io::Error::last_os_error())
+    } else {
+        None
+    };
+    close_handle(handle);
+
+    match error {
+        Some(error) if is_expected_shutdown_termination_error(&error) => Ok(()),
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn capture_live_descendant_identities(
+    root_pid: u32,
+    root_created_at: Option<u64>,
+    previous: &[ProcessIdentity],
+    log: &dyn Fn(&str),
+) -> Vec<ProcessIdentity> {
+    let mut by_pid: HashMap<u32, ProcessIdentity> = HashMap::new();
+    let mut scan_roots = vec![root_pid];
+
+    for identity in previous {
+        let probe = probe_pid_windows(identity.pid);
+        match probe {
+            ProcessProbe::Missing => {
+                // PID is not yet recycled, so any live process still listing it as
+                // ParentProcessID (with timestamp >= root_created_at) is a real grandchild.
+                scan_roots.push(identity.pid);
+            }
+            _ if probe_matches_identity(probe, *identity) => {
+                by_pid.insert(identity.pid, *identity);
+                scan_roots.push(identity.pid);
+            }
+            // Alive with a different creation timestamp means PID was recycled; ignore it.
+            _ => {}
+        }
+    }
+
+    match snapshot_process_parent_pairs() {
+        Ok(entries) => {
+            for desc_pid in collect_strict_descendants_from_roots(&scan_roots, &entries) {
+                if desc_pid == root_pid || by_pid.contains_key(&desc_pid) {
+                    continue;
+                }
+                let ProcessProbe::Alive { created_at } = probe_pid_windows(desc_pid) else {
+                    continue;
+                };
+                if !is_plausible_descendant_creation_time(root_created_at, created_at) {
+                    continue;
+                }
+                by_pid.insert(
+                    desc_pid,
+                    ProcessIdentity {
+                        pid: desc_pid,
+                        created_at,
+                    },
+                );
+            }
+        }
+        Err(error) => {
+            log(&format!(
+                "native Windows descendant snapshot failed: root_pid={root_pid}, error={error}"
+            ));
+        }
+    }
+
+    let mut result: Vec<ProcessIdentity> = by_pid.into_values().collect();
+    result.sort_by_key(|identity| identity.pid);
+    result
+}
+
+/// Stop any backend descendant processes that survived after the launcher exited.
+///
+/// The caller must still hold the launcher's `Child` handle while invoking this helper so
+/// Windows cannot recycle `root_pid` during the post-exit snapshot.
+#[cfg(target_os = "windows")]
+fn cleanup_windows_descendants_after_exit(
+    root_pid: u32,
+    root_created_at: Option<u64>,
+    pre_descendants: &[ProcessIdentity],
+    wait_budget: Duration,
+    log: &dyn Fn(&str),
+) -> bool {
+    let start = Instant::now();
+    let mut tracked = pre_descendants.to_vec();
+    let poll_interval = Duration::from_millis(CHILD_EXIT_POLL_INTERVAL_MS);
+
+    loop {
+        let live = capture_live_descendant_identities(root_pid, root_created_at, &tracked, log);
+        if live.is_empty() {
+            return true;
+        }
+
+        let pids: Vec<u32> = live.iter().map(|identity| identity.pid).collect();
+        log(&format!(
+            "backend launcher exited with live descendant process(es); terminating descendants: root_pid={root_pid}, descendants={pids:?}"
+        ));
+
+        for identity in &live {
+            if !tracked.iter().any(|existing| existing.pid == identity.pid) {
+                tracked.push(*identity);
+            }
+            if let Err(error) = terminate_process_identity_windows(*identity) {
+                log(&format!(
+                    "native Windows descendant termination failed: root_pid={root_pid}, pid={}, error={error}",
+                    identity.pid
+                ));
+            }
+        }
+
+        // Poll until the terminated batch disappears or the bounded wait expires.
+        loop {
+            let still_live: Vec<u32> = live
+                .iter()
+                .filter(|identity| {
+                    probe_matches_identity(probe_pid_windows(identity.pid), **identity)
+                })
+                .map(|identity| identity.pid)
+                .collect();
+            if still_live.is_empty() {
+                break;
+            }
+            let elapsed = start.elapsed();
+            if elapsed >= wait_budget {
+                log(&format!(
+                    "descendant process(es) still running after forced termination: root_pid={root_pid}, descendants={still_live:?}"
+                ));
+                return false;
+            }
+            thread::sleep(poll_interval.min(wait_budget.saturating_sub(elapsed)));
+        }
+
+        if start.elapsed() >= wait_budget {
+            let remaining =
+                capture_live_descendant_identities(root_pid, root_created_at, &tracked, log);
+            if remaining.is_empty() {
+                return true;
+            }
+            let pids: Vec<u32> = remaining.iter().map(|identity| identity.pid).collect();
+            log(&format!(
+                "descendant process(es) remained alive when cleanup budget expired: root_pid={root_pid}, descendants={pids:?}"
+            ));
+            return false;
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn terminate_process_tree_native(root_pid: u32, log: &dyn Fn(&str)) {
     let process_tree = match snapshot_process_tree(root_pid) {
         Ok(process_tree) => process_tree,
@@ -660,6 +878,8 @@ where
 {
     let pid = child.id();
     let start = Instant::now();
+    let root_created_at = process_creation_time(child.as_raw_handle() as HANDLE);
+    let pre_descendants = capture_live_descendant_identities(pid, root_created_at, &[], &log);
 
     if let Some(event) = shutdown_event {
         let graceful_wait = compute_windows_system_shutdown_graceful_wait(timeout);
@@ -667,10 +887,20 @@ where
             match event.signal() {
                 Ok(()) => {
                     if wait_for_child_exit(child, graceful_wait) {
-                        log(&format!(
-                            "backend exited gracefully during Windows shutdown: pid={pid}"
-                        ));
-                        return true;
+                        let remaining_wait = timeout.saturating_sub(start.elapsed());
+                        if cleanup_windows_descendants_after_exit(
+                            pid,
+                            root_created_at,
+                            &pre_descendants,
+                            remaining_wait,
+                            &log,
+                        ) {
+                            log(&format!(
+                                "backend exited gracefully during Windows shutdown: pid={pid}"
+                            ));
+                            return true;
+                        }
+                        return false;
                     }
                 }
                 Err(error) => {
@@ -683,7 +913,17 @@ where
     }
 
     terminate_process_tree_native(pid, &log);
-    wait_for_child_exit(child, timeout.saturating_sub(start.elapsed()))
+    let child_exited = wait_for_child_exit(child, timeout.saturating_sub(start.elapsed()));
+    if !child_exited {
+        return false;
+    }
+    cleanup_windows_descendants_after_exit(
+        pid,
+        root_created_at,
+        &pre_descendants,
+        timeout.saturating_sub(start.elapsed()),
+        &log,
+    )
 }
 
 #[cfg(target_os = "windows")]
@@ -697,6 +937,8 @@ where
     F: Fn(&str) + Copy,
 {
     let pid = child.id();
+    let root_created_at = process_creation_time(child.as_raw_handle() as HANDLE);
+    let pre_descendants = capture_live_descendant_identities(pid, root_created_at, &[], &log);
 
     if let Some(event) = shutdown_event {
         match event.signal() {
@@ -707,17 +949,44 @@ where
                     event_wait.as_millis()
                 ));
                 if wait_for_child_exit(child, event_wait) {
-                    log(&format!(
-                        "backend exited gracefully after Windows shutdown event: pid={pid}"
-                    ));
-                    return true;
+                    let descendant_wait = compute_followup_wait(
+                        timeout,
+                        Duration::from_millis(FORCE_STOP_WAIT_MAX_WINDOWS_MS),
+                    );
+                    if cleanup_windows_descendants_after_exit(
+                        pid,
+                        root_created_at,
+                        &pre_descendants,
+                        descendant_wait,
+                        &log,
+                    ) {
+                        log(&format!(
+                            "backend exited gracefully after Windows shutdown event: pid={pid}"
+                        ));
+                        return true;
+                    }
+                    return false;
                 }
-                return force_kill_windows_process_tree(
+                let forced_exit = force_kill_windows_process_tree(
                     child,
                     pid,
                     timeout,
                     "shutdown-event-timeout",
                     log,
+                );
+                if !forced_exit {
+                    return false;
+                }
+                let descendant_wait = compute_followup_wait(
+                    timeout,
+                    Duration::from_millis(FORCE_STOP_WAIT_MAX_WINDOWS_MS),
+                );
+                return cleanup_windows_descendants_after_exit(
+                    pid,
+                    root_created_at,
+                    &pre_descendants,
+                    descendant_wait,
+                    &log,
                 );
             }
             Err(error) => {
@@ -890,6 +1159,19 @@ mod tests {
     }
 
     #[test]
+    fn collect_strict_descendants_from_roots_tracks_orphans_after_intermediate_exit() {
+        let descendants = collect_strict_descendants_from_roots(
+            &[10, 20],
+            &[(20, 10), (30, 20), (31, 30), (99, 98)],
+        );
+        assert_eq!(descendants, vec![30, 31]);
+        assert!(is_plausible_descendant_creation_time(Some(100), Some(100)));
+        assert!(is_plausible_descendant_creation_time(Some(100), Some(120)));
+        assert!(!is_plausible_descendant_creation_time(Some(100), Some(99)));
+        assert!(is_plausible_descendant_creation_time(None, Some(50)));
+    }
+
+    #[test]
     #[cfg(target_os = "windows")]
     fn windows_shutdown_event_signals_session_local_handle_and_redacts_debug() {
         use windows_sys::Win32::{
@@ -898,9 +1180,19 @@ mod tests {
         };
         const EVENT_SYNCHRONIZE: u32 = 0x0010_0000;
 
+        // Pre-seed a stale ERROR_ALREADY_EXISTS on the calling thread to verify
+        // CreateEventW clears LastError before checking for name collisions.
+        unsafe { SetLastError(ERROR_ALREADY_EXISTS) };
         let event = WindowsShutdownEvent::create().expect("create shutdown event");
         assert!(event.name().starts_with("Local\\AstrBotDesktopShutdown-"));
         assert_eq!(format!("{event:?}"), "WindowsShutdownEvent([redacted])");
+
+        let collision = WindowsShutdownEvent::create_named(event.name().to_string())
+            .expect_err("duplicate event name must still fail with ERROR_ALREADY_EXISTS");
+        assert_eq!(
+            collision.raw_os_error().map(|code| code as u32),
+            Some(ERROR_ALREADY_EXISTS)
+        );
 
         let wide_name: Vec<u16> = event
             .name()
@@ -918,6 +1210,63 @@ mod tests {
         let after = unsafe { WaitForSingleObject(watcher_handle, 0) };
         close_handle(watcher_handle);
         assert_eq!(after, WAIT_OBJECT_0);
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn windows_graceful_stop_terminates_surviving_descendant_after_launcher_exits() {
+        let event = WindowsShutdownEvent::create().expect("create shutdown event");
+        let mut launcher = Command::new("cmd.exe")
+            .args(["/C", "start /B ping.exe -n 30 127.0.0.1 >NUL & exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(WINDOWS_CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn launcher cmd");
+
+        let root_pid = launcher.id();
+        let root_created_at = process_creation_time(launcher.as_raw_handle() as HANDLE);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut descendants = Vec::new();
+        while Instant::now() < deadline {
+            descendants =
+                capture_live_descendant_identities(root_pid, root_created_at, &[], &|_| {});
+            if !descendants.is_empty() && launcher.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            !descendants.is_empty(),
+            "expected spawned descendant process to be running after launcher exit"
+        );
+
+        let stopped = stop_child_process_gracefully(
+            &mut launcher,
+            Some(&event),
+            Duration::from_secs(2),
+            |_| {},
+        );
+        let still_alive: Vec<u32> = descendants
+            .iter()
+            .filter(|identity| probe_matches_identity(probe_pid_windows(identity.pid), **identity))
+            .map(|identity| identity.pid)
+            .collect();
+
+        // Safety cleanup in case of assertion failure.
+        for identity in &descendants {
+            let _ = terminate_process_identity_windows(*identity);
+        }
+
+        assert!(
+            stopped,
+            "graceful stop should report success after terminating descendants"
+        );
+        assert!(
+            still_alive.is_empty(),
+            "surviving descendant(s) must be terminated: {still_alive:?}"
+        );
     }
 
     fn test_identity(pid: u32, created_at: Option<u64>) -> ProcessIdentity {
