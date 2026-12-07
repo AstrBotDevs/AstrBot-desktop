@@ -193,7 +193,7 @@ impl BackendState {
     }
 
     #[cfg(target_os = "windows")]
-    fn clear_shutdown_event_for_pid(&self, pid: u32) {
+    pub(crate) fn clear_shutdown_event_for_pid(&self, pid: u32) {
         let _ = self.take_shutdown_event(pid);
     }
 

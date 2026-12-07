@@ -355,6 +355,8 @@ impl BackendState {
             let pid = child.id();
             match child.try_wait() {
                 Ok(Some(status)) => {
+                    #[cfg(target_os = "windows")]
+                    self.clear_shutdown_event_for_pid(pid);
                     *guard = None;
                     Err(format!(
                         "Backend process exited before becoming reachable: {status}"
@@ -959,5 +961,44 @@ mod tests {
             describe_heartbeat_age(None, UNIX_EPOCH + Duration::from_millis(5_500)),
             "none"
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn live_child_pid_clears_shutdown_event_when_reaping_exited_child() {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let mut child = Command::new("cmd.exe")
+            .args(["/C", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn short-lived cmd");
+        let pid = child.id();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if child.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let state = BackendState::default();
+        let event =
+            crate::process_control::WindowsShutdownEvent::create().expect("create shutdown event");
+        *state.child.lock().unwrap() = Some(child);
+        state.record_shutdown_event(pid, Some(event));
+        assert!(state.shutdown_event.lock().unwrap().is_some());
+
+        let err = state
+            .live_child_pid()
+            .expect_err("exited child must report readiness error");
+        assert!(err.contains("exited before becoming reachable"));
+        assert!(state.child.lock().unwrap().is_none());
+        assert!(state.shutdown_event.lock().unwrap().is_none());
     }
 }
