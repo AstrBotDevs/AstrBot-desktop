@@ -125,15 +125,44 @@ def preload_windows_runtime_dlls() -> None:
 
 
 _ORIGINAL_CREATE_DEFAULT_CONTEXT = None
+_TRUSTSTORE_INJECTED = False
 
-# We globally monkey-patch ssl.create_default_context on Windows.
-# This prevents OpenSSL Applink crashes caused by default CA loading
-# by enforcing the use of certifi's CA bundle for SERVER_AUTH.
+
+def _has_explicit_ssl_cert_env() -> bool:
+    if sys.flags.ignore_environment:
+        return False
+    return bool(
+        os.environ.get("SSL_CERT_FILE", "").strip()
+        or os.environ.get("SSL_CERT_DIR", "").strip()
+    )
+
+
+# Configure Windows TLS verification without triggering OpenSSL Applink crashes:
+# 1. Prefer truststore so Python verifies certificates via Windows CryptoAPI,
+#    respecting the OS trusted root store with full chain and hostname checks.
+# 2. Fall back to patching ssl.create_default_context with certifi only when
+#    truststore is unavailable/fails and neither caller CA args nor
+#    SSL_CERT_FILE / SSL_CERT_DIR are explicitly set.
 def configure_windows_safe_default_ssl_context() -> None:
-    global _ORIGINAL_CREATE_DEFAULT_CONTEXT
+    global _ORIGINAL_CREATE_DEFAULT_CONTEXT, _TRUSTSTORE_INJECTED
     if sys.platform != "win32":
         return
-    if _ORIGINAL_CREATE_DEFAULT_CONTEXT is not None:
+    if _TRUSTSTORE_INJECTED or _ORIGINAL_CREATE_DEFAULT_CONTEXT is not None:
+        return
+
+    try:
+        import truststore
+
+        truststore.inject_into_ssl()
+    except ImportError:
+        pass
+    except Exception as exc:
+        print(
+            f"[ssl-context] truststore injection failed ({exc.__class__.__name__}: {exc}); falling back to certifi",
+            file=sys.stderr,
+        )
+    else:
+        _TRUSTSTORE_INJECTED = True
         return
 
     try:
@@ -161,6 +190,7 @@ def configure_windows_safe_default_ssl_context() -> None:
             and cafile is None
             and capath is None
             and cadata is None
+            and not _has_explicit_ssl_cert_env()
         ):
             cafile = certifi.where()
         return _ORIGINAL_CREATE_DEFAULT_CONTEXT(
