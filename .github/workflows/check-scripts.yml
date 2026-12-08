@@ -92,3 +92,19 @@ jobs:
           fi
 
           python3 -m unittest discover -s scripts/ci -p 'test_*.py'
+
+  windows-cleanup-script:
+    name: Windows cleanup script behavior
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6.0.2
+
+      - name: Setup Node
+        uses: ./.github/actions/setup-toolchains
+        with:
+          node-version: '20'
+          setup-python: 'false'
+
+      - name: Run Windows cleanup script behavior tests
+        run: node --test scripts/ci/windows-installer-cleanup-script.test.mjs
