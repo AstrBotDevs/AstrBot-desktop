@@ -1,4 +1,6 @@
 use serde::Deserialize;
+#[cfg(target_os = "windows")]
+use std::sync::Condvar;
 use std::{
     env,
     path::PathBuf,
@@ -75,6 +77,16 @@ pub(crate) struct BackendState {
     /// Session-local Win32 shutdown event bound to the currently tracked packaged child PID.
     #[cfg(target_os = "windows")]
     pub(crate) shutdown_event: Mutex<Option<(u32, process_control::WindowsShutdownEvent)>>,
+    /// Coordinates an in-flight Windows backend stop without holding `child` across waits,
+    /// so `WM_QUERYENDSESSION` never blocks behind a multi-second graceful stop.
+    #[cfg(target_os = "windows")]
+    pub(crate) active_stop: Mutex<Option<process_control::ActiveBackendStop>>,
+    #[cfg(target_os = "windows")]
+    pub(crate) active_stop_cv: Condvar,
+    /// Retains the reaped launcher handle and tracked descendants when post-exit descendant
+    /// cleanup fails so retries re-run descendant termination before reporting stopped.
+    #[cfg(target_os = "windows")]
+    pub(crate) pending_descendant_cleanup: Mutex<Option<process_control::PendingDescendantCleanup>>,
     /// Identity of the last process this shell spawned, captured while it was still
     /// running. Kept separately from `child` because the `Child` handle is consumed or
     /// dropped while the OS may still be tearing the process down.
@@ -142,6 +154,12 @@ impl Default for BackendState {
             child: Mutex::new(None),
             #[cfg(target_os = "windows")]
             shutdown_event: Mutex::new(None),
+            #[cfg(target_os = "windows")]
+            active_stop: Mutex::new(None),
+            #[cfg(target_os = "windows")]
+            active_stop_cv: Condvar::new(),
+            #[cfg(target_os = "windows")]
+            pending_descendant_cleanup: Mutex::new(None),
             last_spawned_identity: Mutex::new(None),
             backend_url: backend::config::normalize_backend_url(
                 &env::var("ASTRBOT_BACKEND_URL")
