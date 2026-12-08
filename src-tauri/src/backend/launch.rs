@@ -612,6 +612,13 @@ impl BackendState {
             append_desktop_log("backend child already exists, skip re-spawn");
             return Ok(None);
         }
+        #[cfg(target_os = "windows")]
+        if self.has_active_stop_or_pending_descendant_cleanup() {
+            return Err(
+                "Previous backend stop or descendant cleanup is still pending; refusing to start a replacement."
+                    .to_string(),
+            );
+        }
         let child = command.spawn().map_err(|error| {
             format!(
                 "Failed to spawn backend process with command {:?}: {}",
