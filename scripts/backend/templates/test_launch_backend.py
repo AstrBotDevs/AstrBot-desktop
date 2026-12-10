@@ -249,5 +249,181 @@ class StartupHeartbeatTests(unittest.TestCase):
         register.assert_not_called()
 
 
+class WindowsShutdownWatcherTests(unittest.TestCase):
+    def setUp(self) -> None:
+        launch_backend._SHUTDOWN_REQUESTED.clear()
+
+    def test_watch_windows_shutdown_event_ignores_timeout_and_triggers_once_on_signal(
+        self,
+    ) -> None:
+        stop_event = launch_backend.threading.Event()
+        on_shutdown = mock.Mock()
+
+        # First verify timeout alone does NOT invoke on_shutdown.
+        timeout_kernel32 = mock.Mock()
+
+        def wait_timeout_then_stop(_handle: int, _timeout: int) -> int:
+            stop_event.set()
+            return launch_backend._WIN32_WAIT_TIMEOUT
+
+        timeout_kernel32.WaitForSingleObject.side_effect = wait_timeout_then_stop
+        with mock.patch.object(
+            launch_backend,
+            "_open_windows_shutdown_event",
+            return_value=(timeout_kernel32, 88),
+        ):
+            launch_backend.watch_windows_shutdown_event(
+                "Local\\AstrBotDesktopShutdown-timeout",
+                stop_event,
+                poll_timeout_ms=50,
+                on_shutdown=on_shutdown,
+            )
+
+        on_shutdown.assert_not_called()
+        timeout_kernel32.CloseHandle.assert_called_once_with(88)
+
+        # Then verify timeout followed by signal invokes on_shutdown only on the signaled poll.
+        stop_event = launch_backend.threading.Event()
+        signal_kernel32 = mock.Mock()
+        polls = 0
+
+        def wait_timeout_then_signal(_handle: int, _timeout: int) -> int:
+            nonlocal polls
+            polls += 1
+            if polls == 1:
+                return launch_backend._WIN32_WAIT_TIMEOUT
+            on_shutdown.assert_not_called()
+            return launch_backend._WIN32_WAIT_OBJECT_0
+
+        signal_kernel32.WaitForSingleObject.side_effect = wait_timeout_then_signal
+        with mock.patch.object(
+            launch_backend,
+            "_open_windows_shutdown_event",
+            return_value=(signal_kernel32, 99),
+        ):
+            launch_backend.watch_windows_shutdown_event(
+                "Local\\AstrBotDesktopShutdown-test",
+                stop_event,
+                poll_timeout_ms=50,
+                on_shutdown=on_shutdown,
+            )
+
+        self.assertEqual(polls, 2)
+        on_shutdown.assert_called_once_with()
+        signal_kernel32.CloseHandle.assert_called_once_with(99)
+
+    def test_request_graceful_shutdown_handles_active_and_ignored_sigint(self) -> None:
+        # 1. Active SIGINT handler is preferred.
+        with mock.patch.object(
+            launch_backend.signal,
+            "getsignal",
+            return_value=launch_backend.signal.default_int_handler,
+        ):
+            with mock.patch.object(
+                launch_backend.signal, "raise_signal"
+            ) as raise_signal:
+                launch_backend.request_graceful_shutdown()
+
+        self.assertTrue(launch_backend._SHUTDOWN_REQUESTED.is_set())
+        raise_signal.assert_called_once_with(launch_backend.signal.SIGINT)
+
+        # 2. When SIGINT is SIG_IGN, fall back to SIGBREAK (if callable) or async exception injection
+        #    rather than _thread.interrupt_main() which Python discards for SIG_IGN.
+        launch_backend._SHUTDOWN_REQUESTED.clear()
+        sigbreak = getattr(launch_backend.signal, "SIGBREAK", None)
+        if sigbreak is not None:
+            def fake_getsignal_sigbreak(signum: int):
+                if signum == launch_backend.signal.SIGINT:
+                    return launch_backend.signal.SIG_IGN
+                if signum == sigbreak:
+                    return launch_backend._raise_keyboard_interrupt_signal_handler
+                return launch_backend.signal.SIG_DFL
+
+            with mock.patch.object(
+                launch_backend.signal, "getsignal", side_effect=fake_getsignal_sigbreak
+            ):
+                with mock.patch.object(
+                    launch_backend.signal, "raise_signal"
+                ) as raise_signal:
+                    launch_backend.request_graceful_shutdown()
+
+            raise_signal.assert_called_once_with(sigbreak)
+
+        # 3. When all candidate signals are ignored/default, inject KeyboardInterrupt directly.
+        launch_backend._SHUTDOWN_REQUESTED.clear()
+        with mock.patch.object(
+            launch_backend.signal, "getsignal", return_value=launch_backend.signal.SIG_IGN
+        ):
+            with mock.patch.object(
+                launch_backend,
+                "_inject_main_thread_keyboard_interrupt",
+                return_value=True,
+            ) as inject_mock:
+                with mock.patch.object(
+                    launch_backend._thread, "interrupt_main"
+                ) as interrupt_main_mock:
+                    launch_backend.request_graceful_shutdown()
+
+        inject_mock.assert_called_once_with()
+        interrupt_main_mock.assert_not_called()
+
+    def test_start_windows_shutdown_watcher_pops_env_var_and_main_catches_early_interrupt(
+        self,
+    ) -> None:
+        thread = mock.Mock()
+        register = mock.Mock()
+        with mock.patch.object(launch_backend.sys, "platform", "win32"):
+            with mock.patch.dict(
+                launch_backend.os.environ,
+                {launch_backend.SHUTDOWN_EVENT_ENV: "Local\\AstrBotDesktopShutdown-abc"},
+                clear=False,
+            ):
+                with mock.patch.object(
+                    launch_backend.threading, "Thread", return_value=thread
+                ):
+                    with mock.patch.object(
+                        launch_backend.atexit, "register", register
+                    ):
+                        with mock.patch.object(
+                            launch_backend, "_install_windows_shutdown_signal_handler"
+                        ) as install_handler:
+                            launch_backend.start_windows_shutdown_watcher()
+                            self.assertNotIn(
+                                launch_backend.SHUTDOWN_EVENT_ENV,
+                                launch_backend.os.environ,
+                            )
+
+        install_handler.assert_called_once_with()
+        thread.start.assert_called_once_with()
+        register.assert_called_once()
+
+        # Verify expected shutdown arriving before runpy.run_path exits cleanly without traceback.
+        def trigger_early_interrupt() -> None:
+            launch_backend._SHUTDOWN_REQUESTED.set()
+            raise KeyboardInterrupt
+
+        with mock.patch.object(launch_backend, "configure_stdio_utf8"):
+            with mock.patch.object(launch_backend, "configure_windows_dll_search_path"):
+                with mock.patch.object(launch_backend, "preload_windows_runtime_dlls"):
+                    with mock.patch.object(
+                        launch_backend, "configure_windows_safe_default_ssl_context"
+                    ):
+                        with mock.patch.object(launch_backend, "start_startup_heartbeat"):
+                            with mock.patch.object(
+                                launch_backend, "start_windows_shutdown_watcher"
+                            ):
+                                with mock.patch.object(
+                                    launch_backend,
+                                    "configure_runtime_core_lock_path",
+                                    side_effect=trigger_early_interrupt,
+                                ):
+                                    with mock.patch.object(
+                                        launch_backend.runpy, "run_path"
+                                    ) as run_path_mock:
+                                        launch_backend.main()
+
+        run_path_mock.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

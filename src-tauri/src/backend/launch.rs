@@ -473,6 +473,24 @@ impl BackendState {
             sanitize_packaged_python_environment(&mut command, append_desktop_log);
         }
 
+        #[cfg(target_os = "windows")]
+        let shutdown_event = if plan.packaged_mode {
+            match crate::process_control::WindowsShutdownEvent::create() {
+                Ok(event) => {
+                    command.env(crate::BACKEND_SHUTDOWN_EVENT_ENV, event.name());
+                    Some(event)
+                }
+                Err(error) => {
+                    append_desktop_log(&format!(
+                        "failed to create Windows backend shutdown event; graceful stop will fall back to taskkill: {error}"
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         if let Some(root_dir) = &plan.root_dir {
             command.env(crate::ASTRBOT_ROOT_ENV, root_dir);
         }
@@ -526,9 +544,11 @@ impl BackendState {
             command.stderr(Stdio::null());
         }
 
-        let Some(child_pid) = self.spawn_backend_command(
+        let Some(child_pid) = self.spawn_backend_command_with_shutdown_event(
             &mut command,
             plan,
+            #[cfg(target_os = "windows")]
+            shutdown_event,
             #[cfg(test)]
             || {},
         )?
@@ -543,11 +563,30 @@ impl BackendState {
         Ok(())
     }
 
-    /// Spawn and register the child atomically with respect to exit cleanup.
+    #[cfg(test)]
     fn spawn_backend_command(
         &self,
         command: &mut Command,
         plan: &crate::LaunchPlan,
+        after_quitting_check: impl FnOnce(),
+    ) -> Result<Option<u32>, String> {
+        self.spawn_backend_command_with_shutdown_event(
+            command,
+            plan,
+            #[cfg(target_os = "windows")]
+            None,
+            after_quitting_check,
+        )
+    }
+
+    /// Spawn and register the child atomically with respect to exit cleanup.
+    fn spawn_backend_command_with_shutdown_event(
+        &self,
+        command: &mut Command,
+        plan: &crate::LaunchPlan,
+        #[cfg(target_os = "windows")] shutdown_event: Option<
+            crate::process_control::WindowsShutdownEvent,
+        >,
         #[cfg(test)] after_quitting_check: impl FnOnce(),
     ) -> Result<Option<u32>, String> {
         #[cfg(test)]
@@ -573,6 +612,13 @@ impl BackendState {
             append_desktop_log("backend child already exists, skip re-spawn");
             return Ok(None);
         }
+        #[cfg(target_os = "windows")]
+        if self.has_active_stop_or_pending_descendant_cleanup() {
+            return Err(
+                "Previous backend stop or descendant cleanup is still pending; refusing to start a replacement."
+                    .to_string(),
+            );
+        }
         let child = command.spawn().map_err(|error| {
             format!(
                 "Failed to spawn backend process with command {:?}: {}",
@@ -587,6 +633,8 @@ impl BackendState {
             plan.cwd.display()
         ));
         *child_guard = Some(child);
+        #[cfg(target_os = "windows")]
+        self.record_shutdown_event(child_pid, shutdown_event);
         // Record the identity while the process is certainly alive; a later restart uses
         // it to prove the process is gone instead of trusting the `Child` handle.
         self.record_spawned_identity(child_pid);

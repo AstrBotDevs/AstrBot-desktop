@@ -35,6 +35,9 @@ pub(crate) const BACKEND_STARTUP_IDLE_TIMEOUT_MAX_MS: u64 = 15 * 60 * 1000;
 // Keep this in sync with STARTUP_HEARTBEAT_ENV in scripts/backend/templates/launch_backend.py.
 pub(crate) const BACKEND_STARTUP_HEARTBEAT_PATH_ENV: &str =
     "ASTRBOT_BACKEND_STARTUP_HEARTBEAT_PATH";
+// Keep this in sync with SHUTDOWN_EVENT_ENV in scripts/backend/templates/launch_backend.py.
+#[cfg(target_os = "windows")]
+pub(crate) const BACKEND_SHUTDOWN_EVENT_ENV: &str = "ASTRBOT_BACKEND_SHUTDOWN_EVENT";
 pub(crate) const DEFAULT_BACKEND_STARTUP_HEARTBEAT_RELATIVE_PATH: &str =
     "data/backend-startup-heartbeat.json";
 pub(crate) const DEFAULT_BACKEND_PING_TIMEOUT_MS: u64 = 5_000;
