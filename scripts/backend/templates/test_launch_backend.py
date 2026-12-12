@@ -14,6 +14,25 @@ launch_backend = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(launch_backend)
 
 
+class OpenBLASTests(unittest.TestCase):
+    def test_thread_default_is_windows_only_and_respects_explicit_settings(self):
+        for platform, configured, expected in (
+            ("win32", None, "1"),
+            ("win32", "4", "4"),
+            ("linux", None, None),
+        ):
+            with (
+                self.subTest(platform=platform, configured=configured),
+                mock.patch.object(launch_backend.sys, "platform", platform),
+                mock.patch.dict(launch_backend.os.environ) as env,
+            ):
+                env.pop("OPENBLAS_NUM_THREADS", None)
+                if configured is not None:
+                    env["OPENBLAS_NUM_THREADS"] = configured
+                launch_backend.configure_windows_openblas()
+                self.assertEqual(env.get("OPENBLAS_NUM_THREADS"), expected)
+
+
 class StartupHeartbeatTests(unittest.TestCase):
     def setUp(self) -> None:
         launch_backend._ORIGINAL_CREATE_DEFAULT_CONTEXT = None
