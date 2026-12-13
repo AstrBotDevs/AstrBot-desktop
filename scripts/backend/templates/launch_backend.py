@@ -278,7 +278,15 @@ def configure_runtime_core_lock_path() -> None:
         os.environ.setdefault(RUNTIME_CORE_LOCK_ENV, str(lock_path))
 
 
+def configure_windows_openblas() -> None:
+    # NumPy and FAISS can each start an OpenBLAS pool at import time.
+    # On Windows their per-thread buffers can commit several GiB before use.
+    if sys.platform == "win32":
+        os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
+
 def main() -> None:
+    configure_windows_openblas()
     configure_stdio_utf8()
     configure_windows_dll_search_path()
     preload_windows_runtime_dlls()
