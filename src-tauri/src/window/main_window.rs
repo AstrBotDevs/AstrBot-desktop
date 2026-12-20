@@ -66,10 +66,11 @@ where
     };
     #[cfg(windows)]
     {
-        // Tao 0.34 can have a stale MINIMIZED flag after a system minimize that
-        // bypasses SC_MINIMIZE. minimize() on an already minimized window
-        // synchronizes the flag from IsIconic without restoring the window.
-        // This keeps hide() from clearing WS_MINIMIZE and losing the restore rect.
+        // Tao's Windows is_minimized() calls IsIconic directly. After a system
+        // minimize that skips SC_MINIMIZE, reapplying minimize() synchronizes
+        // Tao's cached flag without restoring the window. This protects the
+        // restore rectangle when hide() updates the window style. Still try to
+        // hide if the synchronization fails.
         if let Err(error) = window.is_minimized().and_then(|minimized| {
             if minimized {
                 window.minimize()?;
@@ -79,7 +80,6 @@ where
             log(&format!(
                 "failed to sync minimized state before hiding main window: {error}"
             ));
-            return;
         }
     }
     if let Err(error) = window.hide() {

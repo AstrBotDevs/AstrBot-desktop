@@ -14,6 +14,13 @@ pub(crate) fn apply_close_action(app_handle: &AppHandle, choice: CloseAction) {
     }
 }
 
+fn tray_visibility_override(requested: bool) -> Option<bool> {
+    // On Windows, read the resulting state so a failed show or hide leaves the
+    // menu in sync. Keep the requested label on platforms where the visibility
+    // change can be applied asynchronously.
+    (!cfg!(windows)).then_some(requested)
+}
+
 pub fn show_main_window<F>(app_handle: &AppHandle, default_shell_locale: &'static str, log: F)
 where
     F: Fn(&str),
@@ -22,7 +29,7 @@ where
     tray::labels::update_tray_menu_labels_with_visibility(
         app_handle,
         default_shell_locale,
-        Some(true),
+        tray_visibility_override(true),
         log,
     );
 }
@@ -35,7 +42,7 @@ where
     tray::labels::update_tray_menu_labels_with_visibility(
         app_handle,
         default_shell_locale,
-        Some(false),
+        tray_visibility_override(false),
         log,
     );
 }

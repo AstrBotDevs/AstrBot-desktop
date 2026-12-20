@@ -1,7 +1,7 @@
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
-use crate::bridge::commands::desktop_bridge_open_repair_install;
+use crate::{bridge::commands::desktop_bridge_open_repair_install, window, DEFAULT_SHELL_LOCALE};
 
 const STARTUP_ERROR_TITLE: &str = "AstrBot - 启动失败 / Startup failed";
 const REPAIR_INSTALL_LABEL: &str = "下载完整安装包 / Download full installer";
@@ -96,17 +96,9 @@ pub fn show_startup_error<F>(
             "failed to render startup error in startup shell: {error}"
         ));
     }
-    if let Err(error) = window.unminimize() {
-        log(&format!(
-            "failed to unminimize startup error window: {error}"
-        ));
-    }
-    if let Err(error) = window.show() {
-        log(&format!("failed to show startup error window: {error}"));
-    }
-    if let Err(error) = window.set_focus() {
-        log(&format!("failed to focus startup error window: {error}"));
-    }
+    window::actions::show_main_window(app_handle, DEFAULT_SHELL_LOCALE, |message| {
+        log(&format!("while displaying startup error: {message}"));
+    });
 }
 
 #[cfg(test)]
