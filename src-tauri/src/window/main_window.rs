@@ -40,6 +40,14 @@ where
     if let Err(error) = window.unminimize() {
         log(&format!("failed to unminimize main window: {error}"));
     }
+    #[cfg(windows)]
+    match super::windows_placement::recover_offscreen_window(&window) {
+        Ok(true) => log("recovered off-screen main window position"),
+        Ok(false) => {}
+        Err(error) => log(&format!(
+            "failed to recover off-screen main window: {error}"
+        )),
+    }
     if let Err(error) = window.show() {
         log(&format!("failed to show main window: {error}"));
     }
@@ -56,6 +64,24 @@ where
         log("hide_main_window skipped: main window not found");
         return;
     };
+    #[cfg(windows)]
+    {
+        // Tao 0.34 can have a stale MINIMIZED flag after a system minimize that
+        // bypasses SC_MINIMIZE. minimize() on an already minimized window
+        // synchronizes the flag from IsIconic without restoring the window.
+        // This keeps hide() from clearing WS_MINIMIZE and losing the restore rect.
+        if let Err(error) = window.is_minimized().and_then(|minimized| {
+            if minimized {
+                window.minimize()?;
+            }
+            Ok(())
+        }) {
+            log(&format!(
+                "failed to sync minimized state before hiding main window: {error}"
+            ));
+            return;
+        }
+    }
     if let Err(error) = window.hide() {
         log(&format!("failed to hide main window: {error}"));
     }
