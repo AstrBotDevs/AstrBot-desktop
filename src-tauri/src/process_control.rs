@@ -518,7 +518,7 @@ fn collect_strict_descendants_from_roots(root_pids: &[u32], entries: &[(u32, u32
     descendants
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 fn collect_descendant_parent_pairs(
     root_pid: u32,
     entries: &[(u32, u32)],
