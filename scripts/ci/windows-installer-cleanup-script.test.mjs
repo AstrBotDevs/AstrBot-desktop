@@ -77,7 +77,15 @@ test('windows cleanup script emits diagnostic logging for install root and proce
 
   assert.match(source, /Write-Output\s+"\[astrbot-installer\]\s+install root:/);
   assert.match(source, /Write-Output\s+"\[astrbot-installer\]\s+matched process:/);
-  assert.match(source, /Write-Output\s+"\[astrbot-installer\]\s+stopping process:/);
+  assert.match(
+    source,
+    /Write-Information\s+"\[astrbot-installer\]\s+stopping process:.*-InformationAction\s+Continue/
+  );
+  const stopFnMatch = source.match(
+    /function Stop-VerifiedTargetProcess[\s\S]*?(?=\r?\nif \(\$MyInvocation\.InvocationName)/
+  );
+  assert.ok(stopFnMatch, 'Expected Stop-VerifiedTargetProcess function body');
+  assert.doesNotMatch(stopFnMatch[0], /\bWrite-Output\b/);
 });
 
 test('windows cleanup script only matches processes under the provided install root', async () => {
@@ -92,6 +100,7 @@ test('windows cleanup script matches configured backend entrypoints, normalizes 
   const source = await readFile(scriptPath, 'utf8');
 
   assert.match(source, /function Test-IsTargetBackendProcess/);
+  assert.match(source, /function Split-ShlexArguments/);
   assert.match(source, /function Get-PythonScriptPath/);
   assert.match(source, /function Get-BackendCommandLaunchInfo/);
   assert.match(source, /function Get-AllowedBackendScriptPaths/);
@@ -481,6 +490,34 @@ if (process.platform === 'win32') {
             throw 'cmd /c wrapper with ASTRBOT_SOURCE_DIR should match relative process script'
           }
 
+          # 5b. POSIX shlex ASTRBOT_BACKEND_CMD with single-quoted paths containing spaces (matching Rust shlex::split).
+          $spacedExe = Join-Path $root 'backend\\python\\python.exe'
+          $spacedDir = Join-Path $tempBase 'Bot Files'
+          New-Item -ItemType Directory -Force -Path $spacedDir | Out-Null
+          $spacedScript = Join-Path $spacedDir 'main.py'
+          Set-Content -LiteralPath $spacedScript -Value 'print("spaced")' -Encoding UTF8
+          $spacedExeForward = $spacedExe.Replace('\\', '/')
+          $spacedScriptForward = $spacedScript.Replace('\\', '/')
+          $env:ASTRBOT_BACKEND_CMD = "'" + $spacedExeForward + "' '" + $spacedScriptForward + "'"
+          $env:ASTRBOT_BACKEND_CWD = ''
+          $env:ASTRBOT_SOURCE_DIR = ''
+          $shlexTokens = @(Split-ShlexArguments -CommandLine $env:ASTRBOT_BACKEND_CMD)
+          if ($shlexTokens.Count -ne 2 -or $shlexTokens[0] -ne $spacedExeForward -or $shlexTokens[1] -ne $spacedScriptForward) {
+            throw "Split-ShlexArguments failed on single-quoted paths with spaces: count=$($shlexTokens.Count) tokens=$($shlexTokens -join ' | ')"
+          }
+          $allowedSingleQuoted = @(Get-AllowedBackendScriptPaths -installRoot $root)
+          $expectedSpacedScript = Resolve-CanonicalPathOrFallback -PathValue $spacedScript
+          if ($allowedSingleQuoted -notcontains $expectedSpacedScript) {
+            throw "single-quoted ASTRBOT_BACKEND_CMD script missing from allowlist: $($allowedSingleQuoted -join ', ')"
+          }
+          if (-not (Test-IsTargetBackendProcess -ProcessName 'python.exe' -ExecutablePath $spacedExe -CommandLine ('"' + $spacedExe + '" "' + $spacedScript + '"') -installRoot $root -installRootWithSep $rootSep -AllowedScriptPaths $allowedSingleQuoted)) {
+            throw 'process launched via single-quoted POSIX shlex ASTRBOT_BACKEND_CMD should match'
+          }
+          $unclosedTokens = @(Split-ShlexArguments -CommandLine "'C:/Program Files/unclosed")
+          if ($unclosedTokens.Count -ne 0) {
+            throw "unclosed single quote must return empty token list, got $($unclosedTokens.Count)"
+          }
+
           # 6. Strict exact-tick process identity verification (rejects fast 1ms / 1us PID reuse).
           $created = [datetime]'2026-12-07T10:00:00.123456Z'
           $sameProc = [pscustomobject]@{
@@ -574,12 +611,26 @@ if (process.platform === 'win32') {
           -installRootWithSep $rootSep \`
           -AllowedScriptPaths @() \`
           -ExitWaitTimeoutMs 5000
-        if (-not $stopped) {
-          throw 'Stop-VerifiedTargetProcess should return true after process exits'
+        if (-not ($stopped -is [bool]) -or -not $stopped) {
+          throw "Stop-VerifiedTargetProcess should return a single boolean true after process exits, got type=$($stopped.GetType().FullName) value=$stopped"
         }
         $stillAlive = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
         if ($null -ne $stillAlive -and -not $stillAlive.HasExited) {
           throw 'target process was still alive after Stop-VerifiedTargetProcess returned true'
+        }
+        # Verify failure path also returns a single [bool] $false (not an array polluted by diagnostic output).
+        $missingResult = Stop-VerifiedTargetProcess \`
+          -ProcessId $targetPid \`
+          -ProcessName $cim.Name \`
+          -CreationDate $cim.CreationDate \`
+          -ExecutablePath $cim.ExecutablePath \`
+          -CommandLine $cim.CommandLine \`
+          -installRoot $root \`
+          -installRootWithSep $rootSep \`
+          -AllowedScriptPaths @() \`
+          -ExitWaitTimeoutMs 100
+        if (-not ($missingResult -is [bool]) -or $missingResult) {
+          throw "Stop-VerifiedTargetProcess should return a single boolean false for exited target, got type=$($missingResult.GetType().FullName) value=$missingResult"
         }
         Write-Output 'PASS:WAIT_EXIT'
       `;

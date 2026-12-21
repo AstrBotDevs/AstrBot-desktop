@@ -333,6 +333,135 @@ function Split-CommandLineArguments {
     return $arguments.ToArray()
 }
 
+function Split-ShlexArguments {
+    param(
+        [Parameter(Mandatory = $false)]
+        [string]$CommandLine
+    )
+
+    # Mirror Rust `shlex::split` (POSIX shell lexing) used by `launch_plan::resolve_custom_launch`
+    # when parsing ASTRBOT_BACKEND_CMD so single-quoted paths with spaces, double-quoted escapes,
+    # and unquoted backslash escapes tokenize identically to the desktop launcher.
+    if ([string]::IsNullOrWhiteSpace($CommandLine)) {
+        return @()
+    }
+
+    $arguments = New-Object System.Collections.Generic.List[string]
+    $current = New-Object System.Text.StringBuilder
+    $hasToken = $false
+    $inSingleQuotes = $false
+    $inDoubleQuotes = $false
+    $length = $CommandLine.Length
+
+    for ($i = 0; $i -lt $length; $i++) {
+        $ch = $CommandLine[$i]
+
+        if ($inSingleQuotes) {
+            if ($ch -eq "'") {
+                $inSingleQuotes = $false
+            } else {
+                [void]$current.Append($ch)
+            }
+            $hasToken = $true
+            continue
+        }
+
+        if ($inDoubleQuotes) {
+            if ($ch -eq '"') {
+                $inDoubleQuotes = $false
+                $hasToken = $true
+                continue
+            }
+            if ($ch -eq '\') {
+                if (($i + 1) -ge $length) {
+                    return @()
+                }
+                $next = $CommandLine[$i + 1]
+                if ($next -eq '"' -or $next -eq '\' -or $next -eq '$' -or $next -eq '`') {
+                    [void]$current.Append($next)
+                    $i++
+                    $hasToken = $true
+                    continue
+                }
+                if ($next -eq "`n") {
+                    $i++
+                    continue
+                }
+                if ($next -eq "`r" -and ($i + 2) -lt $length -and $CommandLine[$i + 2] -eq "`n") {
+                    $i += 2
+                    continue
+                }
+                [void]$current.Append('\')
+                $hasToken = $true
+                continue
+            }
+            [void]$current.Append($ch)
+            $hasToken = $true
+            continue
+        }
+
+        if ($ch -eq ' ' -or $ch -eq "`t" -or $ch -eq "`n" -or $ch -eq "`r") {
+            if ($hasToken) {
+                $arguments.Add($current.ToString())
+                [void]$current.Clear()
+                $hasToken = $false
+            }
+            continue
+        }
+
+        if ($ch -eq '#' -and -not $hasToken) {
+            while ($i -lt $length -and $CommandLine[$i] -ne "`n") {
+                $i++
+            }
+            continue
+        }
+
+        if ($ch -eq "'") {
+            $inSingleQuotes = $true
+            $hasToken = $true
+            continue
+        }
+
+        if ($ch -eq '"') {
+            $inDoubleQuotes = $true
+            $hasToken = $true
+            continue
+        }
+
+        if ($ch -eq '\') {
+            if (($i + 1) -ge $length) {
+                return @()
+            }
+            $next = $CommandLine[$i + 1]
+            if ($next -eq "`n") {
+                $i++
+                continue
+            }
+            if ($next -eq "`r" -and ($i + 2) -lt $length -and $CommandLine[$i + 2] -eq "`n") {
+                $i += 2
+                continue
+            }
+            [void]$current.Append($next)
+            $i++
+            $hasToken = $true
+            continue
+        }
+
+        [void]$current.Append($ch)
+        $hasToken = $true
+    }
+
+    if ($inSingleQuotes -or $inDoubleQuotes) {
+        return @()
+    }
+
+    if ($hasToken) {
+        $arguments.Add($current.ToString())
+    }
+
+    return $arguments.ToArray()
+}
+
 function Get-PythonScriptPath {
     param(
         [Parameter(Mandatory = $false)]
@@ -793,7 +922,7 @@ function Get-AllowedBackendScriptPaths {
     }
 
     if (-not [string]::IsNullOrWhiteSpace($BackendCmd)) {
-        $cmdArgs = @(Split-CommandLineArguments -CommandLine $BackendCmd)
+        $cmdArgs = @(Split-ShlexArguments -CommandLine $BackendCmd)
         $launchInfo = Get-BackendCommandLaunchInfo -Arguments $cmdArgs
         if ($null -ne $launchInfo -and -not [string]::IsNullOrWhiteSpace($launchInfo.ScriptPath)) {
             $cmdScript = $launchInfo.ScriptPath
@@ -893,7 +1022,7 @@ function Test-IsTargetBackendProcess {
         } elseif (-not [string]::IsNullOrWhiteSpace($BackendCmd) -or -not [string]::IsNullOrWhiteSpace($BackendCwd)) {
             $workingDirOverride = $null
             if (-not [string]::IsNullOrWhiteSpace($BackendCmd)) {
-                $launchInfo = Get-BackendCommandLaunchInfo -Arguments @(Split-CommandLineArguments -CommandLine $BackendCmd)
+                $launchInfo = Get-BackendCommandLaunchInfo -Arguments @(Split-ShlexArguments -CommandLine $BackendCmd)
                 if ($null -ne $launchInfo) {
                     $workingDirOverride = $launchInfo.WorkingDirectoryOverride
                 }
@@ -1085,7 +1214,7 @@ function Stop-VerifiedTargetProcess {
             return $false
         }
 
-        Write-Output "[astrbot-installer] stopping process: pid=$ProcessId"
+        Write-Information "[astrbot-installer] stopping process: pid=$ProcessId" -InformationAction Continue
         try {
             $liveProc.Kill()
         } catch {
@@ -1098,7 +1227,7 @@ function Stop-VerifiedTargetProcess {
             return $true
         }
 
-        Write-Output "[astrbot-installer] timed out waiting for process exit: pid=$ProcessId timeoutMs=$ExitWaitTimeoutMs"
+        Write-Warning "[astrbot-installer] timed out waiting for process exit: pid=$ProcessId timeoutMs=$ExitWaitTimeoutMs"
         return $false
     } catch {
         return $false
