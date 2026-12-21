@@ -125,6 +125,7 @@ def preload_windows_runtime_dlls() -> None:
 
 
 _ORIGINAL_CREATE_DEFAULT_CONTEXT = None
+_ORIGINAL_TRUSTSTORE_LOAD_DEFAULT_CERTS = None
 _TRUSTSTORE_INJECTED = False
 
 
@@ -141,13 +142,54 @@ def _has_explicit_ssl_cert_env() -> bool:
     return cafile is not None or capath is not None
 
 
+def _patch_truststore_load_default_certs(truststore_module: object) -> None:
+    """Prevent truststore.SSLContext.load_default_certs(SERVER_AUTH) from entering
+    CPython's Windows OpenSSL system-store loader (Applink crash #130).
+
+    On Windows, truststore verifies SERVER_AUTH chains via CryptoAPI directly and
+    does not use OpenSSL's X509_STORE populated by load_default_certs().
+    """
+    global _ORIGINAL_TRUSTSTORE_LOAD_DEFAULT_CERTS
+    ctx_cls = getattr(truststore_module, "SSLContext", None)
+    orig_load = getattr(ctx_cls, "load_default_certs", None)
+    if ctx_cls is None or not callable(orig_load):
+        return
+    if getattr(orig_load, "_astrbot_windows_safe_load_default_certs", None) is True:
+        return
+
+    _ORIGINAL_TRUSTSTORE_LOAD_DEFAULT_CERTS = orig_load
+
+    @functools.wraps(orig_load)
+    def safe_load_default_certs(
+        self: object, purpose: ssl.Purpose = ssl.Purpose.SERVER_AUTH
+    ) -> None:
+        if purpose == ssl.Purpose.SERVER_AUTH:
+            return None
+        return orig_load(self, purpose)
+
+    setattr(safe_load_default_certs, "_astrbot_windows_safe_load_default_certs", True)
+    setattr(ctx_cls, "load_default_certs", safe_load_default_certs)
+
+
+def _create_truststore_default_server_auth_context() -> ssl.SSLContext:
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.verify_mode = ssl.CERT_REQUIRED
+    context.check_hostname = True
+    if hasattr(context, "keylog_filename"):
+        keylogfile = os.environ.get("SSLKEYLOGFILE")
+        if keylogfile and not sys.flags.ignore_environment:
+            context.keylog_filename = keylogfile
+    return context
+
+
 # Configure Windows TLS verification without triggering OpenSSL Applink crashes:
 # 1. When SSL_CERT_FILE or SSL_CERT_DIR is configured, skip truststore so custom
 #    CA roots are honored, and forward those paths explicitly to
 #    ssl.create_default_context to avoid OpenSSL's implicit Windows store load.
 # 2. Otherwise prefer truststore so Python verifies certificates via Windows
-#    CryptoAPI, respecting the OS trusted root store with full chain and
-#    hostname checks.
+#    CryptoAPI, while keeping both a safe create_default_context wrapper and a
+#    SERVER_AUTH load_default_certs guard active so callers (including aiohttp at
+#    import time) never re-enter CPython's OpenSSL Windows system-store loader.
 # 3. Fall back to patching ssl.create_default_context with certifi when
 #    truststore is unavailable/fails and neither caller CA args nor
 #    SSL_CERT_FILE / SSL_CERT_DIR are set.
@@ -155,15 +197,16 @@ def configure_windows_safe_default_ssl_context() -> None:
     global _ORIGINAL_CREATE_DEFAULT_CONTEXT, _TRUSTSTORE_INJECTED
     if sys.platform != "win32":
         return
-    if _TRUSTSTORE_INJECTED or _ORIGINAL_CREATE_DEFAULT_CONTEXT is not None:
+    if _ORIGINAL_CREATE_DEFAULT_CONTEXT is not None:
         return
 
     has_explicit_ssl_cert_env = _has_explicit_ssl_cert_env()
-    if not has_explicit_ssl_cert_env:
+    if not has_explicit_ssl_cert_env and not _TRUSTSTORE_INJECTED:
         try:
             import truststore
 
             truststore.inject_into_ssl()
+            _patch_truststore_load_default_certs(truststore)
         except ImportError:
             pass
         except Exception as exc:
@@ -173,14 +216,13 @@ def configure_windows_safe_default_ssl_context() -> None:
             )
         else:
             _TRUSTSTORE_INJECTED = True
-            return
 
     try:
         import certifi
     except ImportError:
         certifi = None
 
-    if certifi is None and not has_explicit_ssl_cert_env:
+    if not _TRUSTSTORE_INJECTED and certifi is None and not has_explicit_ssl_cert_env:
         print(
             "[ssl-context] certifi not available; skipping safe default context patch",
             file=sys.stderr,
@@ -208,6 +250,8 @@ def configure_windows_safe_default_ssl_context() -> None:
             if env_cafile is not None or env_capath is not None:
                 cafile = env_cafile
                 capath = env_capath
+            elif _TRUSTSTORE_INJECTED:
+                return _create_truststore_default_server_auth_context()
             elif certifi is not None:
                 cafile = certifi.where()
         return _ORIGINAL_CREATE_DEFAULT_CONTEXT(
