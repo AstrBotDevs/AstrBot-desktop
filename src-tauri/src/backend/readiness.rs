@@ -356,7 +356,10 @@ impl BackendState {
             match child.try_wait() {
                 Ok(Some(status)) => {
                     #[cfg(target_os = "windows")]
-                    self.clear_shutdown_event_for_pid(pid);
+                    {
+                        self.clear_shutdown_event_for_pid(pid);
+                        self.clear_process_job_for_pid(pid);
+                    }
                     *guard = None;
                     Err(format!(
                         "Backend process exited before becoming reachable: {status}"

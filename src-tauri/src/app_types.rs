@@ -1,6 +1,6 @@
 use serde::Deserialize;
 #[cfg(target_os = "windows")]
-use std::sync::Condvar;
+use std::sync::{atomic::AtomicU64, Condvar};
 use std::{
     env,
     path::PathBuf,
@@ -77,6 +77,14 @@ pub(crate) struct BackendState {
     /// Session-local Win32 shutdown event bound to the currently tracked packaged child PID.
     #[cfg(target_os = "windows")]
     pub(crate) shutdown_event: Mutex<Option<(u32, process_control::WindowsShutdownEvent)>>,
+    /// Win32 Job Object owning the currently tracked backend process tree for kernel-level
+    /// descendant tracking and termination without PID-reuse races.
+    #[cfg(target_os = "windows")]
+    pub(crate) process_job: Mutex<Option<(u32, Arc<process_control::WindowsProcessJob>)>>,
+    /// Monotonic ownership token assigned to each in-flight `ActiveBackendStop` so a
+    /// finishing stop guard can never clear a newer concurrent stop's registration.
+    #[cfg(target_os = "windows")]
+    pub(crate) next_stop_id: AtomicU64,
     /// Coordinates an in-flight Windows backend stop without holding `child` across waits,
     /// so `WM_QUERYENDSESSION` never blocks behind a multi-second graceful stop.
     #[cfg(target_os = "windows")]
@@ -154,6 +162,10 @@ impl Default for BackendState {
             child: Mutex::new(None),
             #[cfg(target_os = "windows")]
             shutdown_event: Mutex::new(None),
+            #[cfg(target_os = "windows")]
+            process_job: Mutex::new(None),
+            #[cfg(target_os = "windows")]
+            next_stop_id: AtomicU64::new(1),
             #[cfg(target_os = "windows")]
             active_stop: Mutex::new(None),
             #[cfg(target_os = "windows")]

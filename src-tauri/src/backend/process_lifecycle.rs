@@ -28,6 +28,7 @@ struct ClaimedChildStop<'a> {
 #[cfg(target_os = "windows")]
 struct ActiveStopGuard<'a> {
     state: &'a BackendState,
+    stop_id: u64,
     released: bool,
 }
 
@@ -37,29 +38,31 @@ impl<'a> ActiveStopGuard<'a> {
         state: &'a BackendState,
         pid: u32,
         root_created_at: Option<u64>,
+        process_job: Option<Arc<process_control::WindowsProcessJob>>,
         abort_graceful_wait: Arc<AtomicBool>,
     ) -> Self {
+        let stop_id = state.next_stop_id.fetch_add(1, Ordering::AcqRel);
+        let active = process_control::ActiveBackendStop {
+            stop_id,
+            pid,
+            root_created_at,
+            process_job,
+            abort_graceful_wait,
+        };
         match state.active_stop.lock() {
             Ok(mut guard) => {
-                *guard = Some(process_control::ActiveBackendStop {
-                    pid,
-                    root_created_at,
-                    abort_graceful_wait,
-                });
+                *guard = Some(active);
             }
             Err(error) => {
                 append_desktop_log(&format!(
                     "backend active-stop lock poisoned on register: pid={pid}, error={error}"
                 ));
-                *error.into_inner() = Some(process_control::ActiveBackendStop {
-                    pid,
-                    root_created_at,
-                    abort_graceful_wait,
-                });
+                *error.into_inner() = Some(active);
             }
         }
         Self {
             state,
+            stop_id,
             released: false,
         }
     }
@@ -69,19 +72,114 @@ impl<'a> ActiveStopGuard<'a> {
         self.released = true;
     }
 
+    /// Atomically restore child/pending/event/job ownership and clear this guard's
+    /// `active_stop` slot using the canonical lock order:
+    /// `child` -> `active_stop` -> `pending_descendant_cleanup` -> `shutdown_event` -> `process_job`.
+    ///
+    /// Keeping restoration and active-stop release under the same critical section prevents a
+    /// concurrent stop caller from claiming the restored `Child` and having its newer
+    /// `ActiveBackendStop` overwritten when this guard finishes.
+    fn finish_restoring(
+        mut self,
+        restored_child: Option<std::process::Child>,
+        restored_pending: Option<process_control::PendingDescendantCleanup>,
+        restored_shutdown_event: Option<(u32, process_control::WindowsShutdownEvent)>,
+        restored_process_job: Option<(u32, Arc<process_control::WindowsProcessJob>)>,
+    ) {
+        let mut child_guard = match self.state.child.lock() {
+            Ok(guard) => guard,
+            Err(error) => {
+                append_desktop_log(&format!(
+                    "backend child lock poisoned on atomic stop restore: {error}"
+                ));
+                error.into_inner()
+            }
+        };
+        let mut active_guard = match self.state.active_stop.lock() {
+            Ok(guard) => guard,
+            Err(error) => {
+                append_desktop_log(&format!(
+                    "backend active-stop lock poisoned on atomic stop restore: {error}"
+                ));
+                error.into_inner()
+            }
+        };
+        let mut pending_guard = match self.state.pending_descendant_cleanup.lock() {
+            Ok(guard) => guard,
+            Err(error) => {
+                append_desktop_log(&format!(
+                    "backend pending descendant cleanup lock poisoned on atomic stop restore: {error}"
+                ));
+                error.into_inner()
+            }
+        };
+
+        if let Some((pid, event)) = restored_shutdown_event {
+            self.state.record_shutdown_event(pid, Some(event));
+        }
+        if let Some((pid, job)) = restored_process_job {
+            self.state.record_process_job(pid, Some(job));
+        }
+        if let Some(child) = restored_child {
+            if child_guard.is_none() {
+                *child_guard = Some(child);
+            }
+        }
+        if let Some(pending) = restored_pending {
+            *pending_guard = Some(pending);
+        }
+
+        let cleared = if active_guard
+            .as_ref()
+            .is_some_and(|active| active.stop_id == self.stop_id)
+        {
+            *active_guard = None;
+            true
+        } else {
+            false
+        };
+
+        drop(pending_guard);
+        drop(active_guard);
+        drop(child_guard);
+        self.released = true;
+        if cleared {
+            self.state.active_stop_cv.notify_all();
+        }
+    }
+
     fn clear(&self) {
-        match self.state.active_stop.lock() {
+        let cleared = match self.state.active_stop.lock() {
             Ok(mut guard) => {
-                *guard = None;
+                if guard
+                    .as_ref()
+                    .is_some_and(|active| active.stop_id == self.stop_id)
+                {
+                    *guard = None;
+                    true
+                } else {
+                    false
+                }
             }
             Err(error) => {
                 append_desktop_log(&format!(
                     "backend active-stop lock poisoned on clear: {error}"
                 ));
-                *error.into_inner() = None;
+                let mut inner = error.into_inner();
+                if inner
+                    .as_ref()
+                    .is_some_and(|active| active.stop_id == self.stop_id)
+                {
+                    *inner = None;
+                    true
+                } else {
+                    false
+                }
             }
+        };
+        if cleared {
+            self.state.active_stop_cv.notify_all();
         }
-        self.state.active_stop_cv.notify_all();
     }
 }
 
@@ -136,11 +234,11 @@ impl BackendState {
 
     #[cfg(target_os = "windows")]
     pub(crate) fn has_active_stop_or_pending_descendant_cleanup(&self) -> bool {
-        let active = match self.active_stop.lock() {
-            Ok(guard) => guard.is_some(),
-            Err(error) => error.into_inner().is_some(),
+        let active_guard = match self.active_stop.lock() {
+            Ok(guard) => guard,
+            Err(error) => error.into_inner(),
         };
-        if active {
+        if active_guard.is_some() {
             return true;
         }
         match self.pending_descendant_cleanup.lock() {
@@ -149,7 +247,7 @@ impl BackendState {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", test))]
     fn store_pending_descendant_cleanup(&self, pending: process_control::PendingDescendantCleanup) {
         match self.pending_descendant_cleanup.lock() {
             Ok(mut guard) => *guard = Some(pending),
@@ -209,22 +307,6 @@ impl BackendState {
     }
 
     #[cfg(target_os = "windows")]
-    fn restore_child_if_empty(&self, child: std::process::Child) {
-        match self.child.lock() {
-            Ok(mut guard) => {
-                if guard.is_none() {
-                    *guard = Some(child);
-                }
-            }
-            Err(error) => {
-                append_desktop_log(&format!(
-                    "backend child lock poisoned when restoring child handle: {error}"
-                ));
-            }
-        }
-    }
-
-    #[cfg(target_os = "windows")]
     fn wait_for_active_stop_to_clear(&self, timeout: Duration) -> bool {
         let start = Instant::now();
         let mut guard = match self.active_stop.lock() {
@@ -260,10 +342,12 @@ impl BackendState {
         };
         let pid = child.id();
         let root_created_at = process_control::capture_child_creation_time(&child);
+        let process_job = self.cloned_process_job_for_pid(pid);
         let abort_flag = Arc::new(AtomicBool::new(false));
         // Register active_stop before releasing self.child (lock order: child -> active_stop)
         // so WM_QUERYENDSESSION, concurrent stops, and spawn never observe an empty gap.
-        let stop_guard = ActiveStopGuard::register(self, pid, root_created_at, abort_flag.clone());
+        let stop_guard =
+            ActiveStopGuard::register(self, pid, root_created_at, process_job, abort_flag.clone());
         drop(guard);
         Ok(Some(ClaimedChildStop {
             child,
@@ -293,9 +377,12 @@ impl BackendState {
             Err(error) => error.into_inner(),
         };
         let pending = pending_guard.take()?;
+        let stop_id = self.next_stop_id.fetch_add(1, Ordering::AcqRel);
         *active_guard = Some(process_control::ActiveBackendStop {
+            stop_id,
             pid: pending.root_pid,
             root_created_at: pending.root_created_at,
+            process_job: pending.process_job.clone(),
             abort_graceful_wait: Arc::new(AtomicBool::new(false)),
         });
         drop(pending_guard);
@@ -304,6 +391,7 @@ impl BackendState {
             pending,
             ActiveStopGuard {
                 state: self,
+                stop_id,
                 released: false,
             },
         ))
@@ -323,12 +411,14 @@ impl BackendState {
         let cleaned = process_control::cleanup_windows_descendants_after_exit(
             pending.root_pid,
             pending.root_created_at,
+            pending.process_job.as_deref(),
             &mut pending.descendants,
             timeout,
             &append_desktop_log,
         );
         if cleaned {
             self.clear_shutdown_event_for_pid(pid);
+            self.clear_process_job_for_pid(pid);
             drop(pending);
             stop_guard.finish();
             confirm_process_identity_exit(
@@ -339,9 +429,8 @@ impl BackendState {
             return Ok(());
         }
 
-        // Retain the launcher handle and tracked descendants before clearing active_stop.
-        self.store_pending_descendant_cleanup(pending);
-        stop_guard.finish();
+        // Retain the launcher handle, job object, and tracked descendants atomically while clearing active_stop.
+        stop_guard.finish_restoring(None, Some(pending), None, None);
         Err(format!(
             "Backend descendant cleanup did not complete after {}ms stop timeout.",
             timeout.as_millis()
@@ -406,11 +495,44 @@ impl BackendState {
         };
 
         if let Some(status) = already_exited {
+            let process_job = self.take_process_job(pid);
             if let Some(mut pending) = self.take_pending_descendant_cleanup() {
                 if pending.root_pid == pid && pending.launcher_handle.is_none() {
                     pending.launcher_handle = Some(child);
                 }
+                if pending.root_pid == pid && pending.process_job.is_none() {
+                    pending.process_job = process_job;
+                }
                 return self.retry_pending_descendant_cleanup(pending, stop_guard, timeout);
+            }
+            if let Some(job) = process_job {
+                let root_created_at = process_control::capture_child_creation_time(&child);
+                let mut descendants = Vec::new();
+                if !process_control::cleanup_windows_descendants_after_exit(
+                    pid,
+                    root_created_at,
+                    Some(job.as_ref()),
+                    &mut descendants,
+                    timeout,
+                    &append_desktop_log,
+                ) {
+                    stop_guard.finish_restoring(
+                        None,
+                        Some(process_control::PendingDescendantCleanup {
+                            launcher_handle: Some(child),
+                            root_pid: pid,
+                            root_created_at,
+                            process_job: Some(job),
+                            descendants,
+                        }),
+                        None,
+                        None,
+                    );
+                    return Err(format!(
+                        "Backend launcher exited before stop, but descendant cleanup did not complete after {}ms timeout.",
+                        timeout.as_millis()
+                    ));
+                }
             }
             append_desktop_log(&format!(
                 "backend process already exited before stop, drop stale handle: pid={pid}, status={status}"
@@ -425,14 +547,20 @@ impl BackendState {
         // here could describe a recycled PID instead of the backend this shell spawned.
         let identity = self.stop_identity(pid);
         let shutdown_event = self.take_shutdown_event(pid);
-        let initial_descendants = self
-            .take_pending_descendant_cleanup_for_pid(pid)
+        let pending_for_pid = self.take_pending_descendant_cleanup_for_pid(pid);
+        let process_job = self.take_process_job(pid).or_else(|| {
+            pending_for_pid
+                .as_ref()
+                .and_then(|item| item.process_job.clone())
+        });
+        let initial_descendants = pending_for_pid
             .map(|pending| pending.descendants)
             .unwrap_or_default();
 
         let outcome = process_control::stop_child_process_gracefully(
             &mut child,
             shutdown_event.as_ref(),
+            process_job.as_deref(),
             &initial_descendants,
             timeout,
             Some(&abort_flag),
@@ -441,6 +569,7 @@ impl BackendState {
 
         match outcome {
             process_control::WindowsStopOutcome::Stopped => {
+                drop(process_job);
                 drop(child);
                 stop_guard.finish();
                 confirm_process_identity_exit(
@@ -454,18 +583,23 @@ impl BackendState {
                 root_created_at,
                 descendants,
             } => {
-                self.restore_child_if_empty(child);
-                if !descendants.is_empty() {
-                    self.store_pending_descendant_cleanup(
-                        process_control::PendingDescendantCleanup {
-                            launcher_handle: None,
-                            root_pid: pid,
-                            root_created_at,
-                            descendants,
-                        },
-                    );
-                }
-                stop_guard.finish();
+                let pending = if !descendants.is_empty() {
+                    Some(process_control::PendingDescendantCleanup {
+                        launcher_handle: None,
+                        root_pid: pid,
+                        root_created_at,
+                        process_job: process_job.clone(),
+                        descendants,
+                    })
+                } else {
+                    None
+                };
+                stop_guard.finish_restoring(
+                    Some(child),
+                    pending,
+                    None,
+                    process_job.map(|job| (pid, job)),
+                );
                 Err(format!(
                     "Backend process did not exit after {}ms graceful stop timeout.",
                     timeout.as_millis()
@@ -475,15 +609,20 @@ impl BackendState {
                 root_created_at,
                 descendants,
             } => {
-                // Keep the reaped launcher handle pinned inside PendingDescendantCleanup so
-                // root_pid cannot be recycled while retries finish descendant cleanup.
-                self.store_pending_descendant_cleanup(process_control::PendingDescendantCleanup {
-                    launcher_handle: Some(child),
-                    root_pid: pid,
-                    root_created_at,
-                    descendants,
-                });
-                stop_guard.finish();
+                // Keep the reaped launcher handle and job object pinned inside
+                // PendingDescendantCleanup atomically while clearing active_stop.
+                stop_guard.finish_restoring(
+                    None,
+                    Some(process_control::PendingDescendantCleanup {
+                        launcher_handle: Some(child),
+                        root_pid: pid,
+                        root_created_at,
+                        process_job,
+                        descendants,
+                    }),
+                    None,
+                    None,
+                );
                 Err(format!(
                     "Backend launcher exited, but descendant cleanup did not complete after {}ms graceful stop timeout.",
                     timeout.as_millis()
@@ -495,29 +634,37 @@ impl BackendState {
                 descendants,
             } => {
                 if launcher_exited {
-                    self.store_pending_descendant_cleanup(
-                        process_control::PendingDescendantCleanup {
+                    stop_guard.finish_restoring(
+                        None,
+                        Some(process_control::PendingDescendantCleanup {
                             launcher_handle: Some(child),
                             root_pid: pid,
                             root_created_at,
+                            process_job,
                             descendants,
-                        },
+                        }),
+                        None,
+                        None,
                     );
                 } else {
-                    self.record_shutdown_event(pid, shutdown_event);
-                    self.restore_child_if_empty(child);
-                    if !descendants.is_empty() {
-                        self.store_pending_descendant_cleanup(
-                            process_control::PendingDescendantCleanup {
-                                launcher_handle: None,
-                                root_pid: pid,
-                                root_created_at,
-                                descendants,
-                            },
-                        );
-                    }
+                    let pending = if !descendants.is_empty() {
+                        Some(process_control::PendingDescendantCleanup {
+                            launcher_handle: None,
+                            root_pid: pid,
+                            root_created_at,
+                            process_job: process_job.clone(),
+                            descendants,
+                        })
+                    } else {
+                        None
+                    };
+                    stop_guard.finish_restoring(
+                        Some(child),
+                        pending,
+                        shutdown_event.map(|event| (pid, event)),
+                        process_job.map(|job| (pid, job)),
+                    );
                 }
-                stop_guard.finish();
                 Err("Backend stop preempted by Windows system shutdown.".to_string())
             }
         }
@@ -650,6 +797,66 @@ impl BackendState {
     }
 
     #[cfg(target_os = "windows")]
+    pub(crate) fn record_process_job(
+        &self,
+        pid: u32,
+        job: Option<Arc<process_control::WindowsProcessJob>>,
+    ) {
+        match self.process_job.lock() {
+            Ok(mut guard) => *guard = job.map(|job| (pid, job)),
+            Err(error) => append_desktop_log(&format!(
+                "backend process job lock poisoned on spawn: pid={pid}, error={error}"
+            )),
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn cloned_process_job_for_pid(
+        &self,
+        pid: u32,
+    ) -> Option<Arc<process_control::WindowsProcessJob>> {
+        match self.process_job.lock() {
+            Ok(guard) => guard
+                .as_ref()
+                .filter(|(recorded_pid, _)| *recorded_pid == pid)
+                .map(|(_, job)| Arc::clone(job)),
+            Err(error) => {
+                append_desktop_log(&format!(
+                    "backend process job lock poisoned on clone: pid={pid}, error={error}"
+                ));
+                None
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn take_process_job(&self, pid: u32) -> Option<Arc<process_control::WindowsProcessJob>> {
+        match self.process_job.lock() {
+            Ok(mut guard) => {
+                if guard
+                    .as_ref()
+                    .is_some_and(|(recorded_pid, _)| *recorded_pid == pid)
+                {
+                    guard.take().map(|(_, job)| job)
+                } else {
+                    None
+                }
+            }
+            Err(error) => {
+                append_desktop_log(&format!(
+                    "backend process job lock poisoned on stop: pid={pid}, error={error}"
+                ));
+                None
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn clear_process_job_for_pid(&self, pid: u32) {
+        let _ = self.take_process_job(pid);
+    }
+
+    #[cfg(target_os = "windows")]
     pub(crate) fn stop_backend_for_system_shutdown(&self, timeout: Duration) -> Result<(), String> {
         let start = Instant::now();
         self.stop_backend_log_rotation_worker();
@@ -665,6 +872,7 @@ impl BackendState {
                 active.abort_graceful_wait.store(true, Ordering::Release);
                 let active_pid = active.pid;
                 let active_root_created_at = active.root_created_at;
+                let active_job = active.process_job.clone();
                 let handoff_budget = (timeout / 4).min(Duration::from_millis(250));
                 let handoff_start = Instant::now();
                 while active_guard.is_some() {
@@ -683,7 +891,7 @@ impl BackendState {
                     }
                 }
                 if active_guard.is_some() {
-                    Some((active_pid, active_root_created_at))
+                    Some((active_pid, active_root_created_at, active_job))
                 } else {
                     None
                 }
@@ -692,27 +900,47 @@ impl BackendState {
             }
         };
 
-        if let Some((active_pid, active_root_created_at)) = active_target {
+        if let Some((active_pid, active_root_created_at, active_job)) = active_target {
             // The in-flight stop did not yield within the short handoff window (for example
-            // while blocked inside taskkill); terminate natively with root_handle_pinned=false
-            // so root_pid and descendants are verified by creation timestamp before termination.
+            // while blocked inside taskkill); terminate via the owning Job Object when available,
+            // or fall back to parent-and-timestamp verified native process-tree termination.
             append_desktop_log(&format!(
                 "in-flight backend stop did not yield during Windows shutdown; terminating process tree natively: pid={active_pid}"
             ));
-            process_control::terminate_process_tree_native(
-                active_pid,
-                active_root_created_at,
-                false,
-                &append_desktop_log,
-            );
+            if let Some(job) = active_job.as_ref() {
+                if let Err(error) = job.terminate(1) {
+                    append_desktop_log(&format!(
+                        "Windows job object termination failed after shutdown handoff timeout; falling back to native tree termination: pid={active_pid}, error={error}"
+                    ));
+                    process_control::terminate_process_tree_native(
+                        active_pid,
+                        active_root_created_at,
+                        false,
+                        &append_desktop_log,
+                    );
+                }
+            } else {
+                process_control::terminate_process_tree_native(
+                    active_pid,
+                    active_root_created_at,
+                    false,
+                    &append_desktop_log,
+                );
+            }
             let remaining = timeout.saturating_sub(start.elapsed());
-            let mut tracked = self
-                .take_pending_descendant_cleanup_for_pid(active_pid)
+            let pending_for_pid = self.take_pending_descendant_cleanup_for_pid(active_pid);
+            let effective_job = active_job.or_else(|| {
+                pending_for_pid
+                    .as_ref()
+                    .and_then(|item| item.process_job.clone())
+            });
+            let mut tracked = pending_for_pid
                 .map(|pending| pending.descendants)
                 .unwrap_or_default();
             let descendants_clean = process_control::cleanup_windows_descendants_after_exit(
                 active_pid,
                 active_root_created_at,
+                effective_job.as_deref(),
                 &mut tracked,
                 remaining,
                 &append_desktop_log,
@@ -743,8 +971,13 @@ impl BackendState {
         {
             let pid = child.id();
             let shutdown_event = self.take_shutdown_event(pid);
-            let initial_descendants = self
-                .take_pending_descendant_cleanup_for_pid(pid)
+            let pending_for_pid = self.take_pending_descendant_cleanup_for_pid(pid);
+            let process_job = self.take_process_job(pid).or_else(|| {
+                pending_for_pid
+                    .as_ref()
+                    .and_then(|item| item.process_job.clone())
+            });
+            let initial_descendants = pending_for_pid
                 .map(|item| item.descendants)
                 .unwrap_or_default();
 
@@ -753,11 +986,13 @@ impl BackendState {
             match process_control::stop_child_process_for_system_shutdown(
                 &mut child,
                 shutdown_event.as_ref(),
+                process_job.as_deref(),
                 &initial_descendants,
                 timeout.saturating_sub(start.elapsed()),
                 append_desktop_log,
             ) {
                 process_control::WindowsStopOutcome::Stopped => {
+                    drop(process_job);
                     drop(child);
                     stop_guard.finish();
                     return Ok(());
@@ -766,18 +1001,23 @@ impl BackendState {
                     root_created_at,
                     descendants,
                 } => {
-                    self.restore_child_if_empty(child);
-                    if !descendants.is_empty() {
-                        self.store_pending_descendant_cleanup(
-                            process_control::PendingDescendantCleanup {
-                                launcher_handle: None,
-                                root_pid: pid,
-                                root_created_at,
-                                descendants,
-                            },
-                        );
-                    }
-                    stop_guard.finish();
+                    let pending = if !descendants.is_empty() {
+                        Some(process_control::PendingDescendantCleanup {
+                            launcher_handle: None,
+                            root_pid: pid,
+                            root_created_at,
+                            process_job: process_job.clone(),
+                            descendants,
+                        })
+                    } else {
+                        None
+                    };
+                    stop_guard.finish_restoring(
+                        Some(child),
+                        pending,
+                        None,
+                        process_job.map(|job| (pid, job)),
+                    );
                     return Err(format!(
                         "Backend process did not exit after {}ms Windows shutdown stop timeout.",
                         timeout.as_millis()
@@ -787,23 +1027,30 @@ impl BackendState {
                     root_created_at,
                     descendants,
                 } => {
-                    self.store_pending_descendant_cleanup(
-                        process_control::PendingDescendantCleanup {
+                    stop_guard.finish_restoring(
+                        None,
+                        Some(process_control::PendingDescendantCleanup {
                             launcher_handle: Some(child),
                             root_pid: pid,
                             root_created_at,
+                            process_job,
                             descendants,
-                        },
+                        }),
+                        None,
+                        None,
                     );
-                    stop_guard.finish();
                     return Err(format!(
                         "Backend descendants did not exit after {}ms Windows shutdown stop timeout.",
                         timeout.as_millis()
                     ));
                 }
                 process_control::WindowsStopOutcome::PreemptedForSystemShutdown { .. } => {
-                    self.restore_child_if_empty(child);
-                    stop_guard.finish();
+                    stop_guard.finish_restoring(
+                        Some(child),
+                        None,
+                        shutdown_event.map(|event| (pid, event)),
+                        process_job.map(|job| (pid, job)),
+                    );
                     return Err(format!(
                         "Backend process did not exit after {}ms Windows shutdown stop timeout.",
                         timeout.as_millis()
@@ -819,32 +1066,51 @@ impl BackendState {
             let mut cleaned = process_control::cleanup_windows_descendants_after_exit(
                 pending.root_pid,
                 pending.root_created_at,
+                pending.process_job.as_deref(),
                 &mut pending.descendants,
                 first_budget,
                 &append_desktop_log,
             );
             if !cleaned {
-                process_control::terminate_process_tree_native(
-                    pending.root_pid,
-                    pending.root_created_at,
-                    pending.launcher_handle.is_some(),
-                    &append_desktop_log,
-                );
+                if let Some(job) = pending.process_job.as_ref() {
+                    if let Err(error) = job.terminate(1) {
+                        append_desktop_log(&format!(
+                            "Windows job object termination failed for pending cleanup during shutdown; falling back to native tree termination: pid={}, error={error}",
+                            pending.root_pid
+                        ));
+                        process_control::terminate_process_tree_native(
+                            pending.root_pid,
+                            pending.root_created_at,
+                            pending.launcher_handle.is_some(),
+                            &append_desktop_log,
+                        );
+                    }
+                } else {
+                    process_control::terminate_process_tree_native(
+                        pending.root_pid,
+                        pending.root_created_at,
+                        pending.launcher_handle.is_some(),
+                        &append_desktop_log,
+                    );
+                }
                 cleaned = process_control::cleanup_windows_descendants_after_exit(
                     pending.root_pid,
                     pending.root_created_at,
+                    pending.process_job.as_deref(),
                     &mut pending.descendants,
                     timeout.saturating_sub(start.elapsed()),
                     &append_desktop_log,
                 );
             }
             if cleaned {
+                let pid = pending.root_pid;
+                self.clear_shutdown_event_for_pid(pid);
+                self.clear_process_job_for_pid(pid);
                 drop(pending);
                 stop_guard.finish();
                 return Ok(());
             }
-            self.store_pending_descendant_cleanup(pending);
-            stop_guard.finish();
+            stop_guard.finish_restoring(None, Some(pending), None, None);
             return Err(format!(
                 "Backend descendants did not exit after {}ms Windows shutdown stop timeout.",
                 timeout.as_millis()
@@ -977,7 +1243,10 @@ impl BackendState {
                 // read that as "backend already stopped" while the PID may already have
                 // been recycled by an unrelated process.
                 #[cfg(target_os = "windows")]
-                self.clear_shutdown_event_for_pid(child_pid);
+                {
+                    self.clear_shutdown_event_for_pid(child_pid);
+                    self.clear_process_job_for_pid(child_pid);
+                }
                 *guard = None;
                 false
             }
@@ -1111,6 +1380,7 @@ mod tests {
             launcher_handle: Some(launcher),
             root_pid,
             root_created_at,
+            process_job: None,
             descendants: vec![survivor_identity],
         });
 
@@ -1262,6 +1532,7 @@ mod tests {
             launcher_handle: Some(claimed_child),
             root_pid: child_pid,
             root_created_at,
+            process_job: None,
             descendants: Vec::new(),
         });
         stop_guard.finish();
@@ -1286,5 +1557,51 @@ mod tests {
         drop(pending);
         pending_guard.finish();
         assert!(!state.has_active_stop_or_pending_descendant_cleanup());
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn windows_stale_active_stop_guard_never_clears_newer_concurrent_stop() {
+        use crate::BackendState;
+        use std::sync::{atomic::AtomicBool, Arc};
+
+        let state = BackendState::default();
+        let first_guard = super::ActiveStopGuard::register(
+            &state,
+            100,
+            Some(1),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let second_guard = super::ActiveStopGuard::register(
+            &state,
+            100,
+            Some(1),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let second_id = second_guard.stop_id;
+
+        // Finishing the older guard must leave the newer active_stop intact.
+        first_guard.finish();
+        let active_id_after_first = state
+            .active_stop
+            .lock()
+            .expect("lock active_stop")
+            .as_ref()
+            .map(|active| active.stop_id);
+        assert_eq!(
+            active_id_after_first,
+            Some(second_id),
+            "older ActiveStopGuard must never clear a newer concurrent stop registration"
+        );
+
+        // Only the owning guard clears the slot.
+        second_guard.finish();
+        assert!(state
+            .active_stop
+            .lock()
+            .expect("lock active_stop")
+            .is_none());
     }
 }

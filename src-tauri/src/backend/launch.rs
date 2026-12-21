@@ -627,6 +627,24 @@ impl BackendState {
             )
         })?;
         let child_pid = child.id();
+        #[cfg(target_os = "windows")]
+        let process_job = match crate::process_control::WindowsProcessJob::create() {
+            Ok(job) => match job.assign_child(&child) {
+                Ok(()) => Some(std::sync::Arc::new(job)),
+                Err(error) => {
+                    append_desktop_log(&format!(
+                        "failed to assign Windows backend process to job object; descendant cleanup will use parent-verified fallback: pid={child_pid}, error={error}"
+                    ));
+                    None
+                }
+            },
+            Err(error) => {
+                append_desktop_log(&format!(
+                    "failed to create Windows backend job object; descendant cleanup will use parent-verified fallback: pid={child_pid}, error={error}"
+                ));
+                None
+            }
+        };
         append_desktop_log(&format!(
             "spawned backend: cmd={:?}, cwd={}",
             build_debug_command(plan),
@@ -634,7 +652,10 @@ impl BackendState {
         ));
         *child_guard = Some(child);
         #[cfg(target_os = "windows")]
-        self.record_shutdown_event(child_pid, shutdown_event);
+        {
+            self.record_shutdown_event(child_pid, shutdown_event);
+            self.record_process_job(child_pid, process_job);
+        }
         // Record the identity while the process is certainly alive; a later restart uses
         // it to prove the process is gone instead of trusting the `Child` handle.
         self.record_spawned_identity(child_pid);
