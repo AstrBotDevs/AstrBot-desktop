@@ -585,16 +585,18 @@ const installRuntimeDependencies = (runtimePython) => {
   }
 
   if (process.platform === 'win32') {
-    const msvcRuntimeResult = runPipInstall(['--only-binary=:all:', 'msvc-runtime']);
-    if (msvcRuntimeResult.error) {
-      throw new Error(
-        `Failed to install Windows MSVC runtime package: ${msvcRuntimeResult.error.message}`,
-      );
-    }
-    if (msvcRuntimeResult.status !== 0) {
-      throw new Error(
-        `Windows MSVC runtime installation failed with exit code ${msvcRuntimeResult.status}.`,
-      );
+    const windowsPackages = [
+      { label: 'Windows MSVC runtime package', requirement: 'msvc-runtime' },
+      { label: 'Windows truststore package', requirement: 'truststore>=0.10.0' },
+    ];
+    for (const { label, requirement } of windowsPackages) {
+      const packageResult = runPipInstall(['--only-binary=:all:', requirement]);
+      if (packageResult.error) {
+        throw new Error(`Failed to install ${label}: ${packageResult.error.message}`);
+      }
+      if (packageResult.status !== 0) {
+        throw new Error(`${label} installation failed with exit code ${packageResult.status}.`);
+      }
     }
   }
 

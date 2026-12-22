@@ -17,6 +17,7 @@ SPEC.loader.exec_module(launch_backend)
 
 class StartupHeartbeatTests(unittest.TestCase):
     def setUp(self) -> None:
+        launch_backend._ORIGINAL_SSL_CONTEXT = None
         launch_backend._ORIGINAL_CREATE_DEFAULT_CONTEXT = None
         launch_backend._ORIGINAL_TRUSTSTORE_LOAD_DEFAULT_CERTS = None
         launch_backend._TRUSTSTORE_INJECTED = False
@@ -160,17 +161,30 @@ class StartupHeartbeatTests(unittest.TestCase):
                     self.assertIs(launch_backend.ssl.create_default_context, original)
 
     def test_windows_ssl_context_prefers_truststore_and_is_idempotent(self) -> None:
-        fake_ctx = mock.Mock(spec=ssl.SSLContext)
-        fake_ctx.load_default_certs = mock.Mock()
-        fake_ssl_cls = mock.Mock(return_value=fake_ctx)
         orig_load_default_certs = mock.Mock()
+        created_truststore_protocols: list[object] = []
+        created_orig_protocols: list[object] = []
 
-        class FakeTruststoreSSLContext:
+        class FakeOrigSSLContext:
+            def __init__(self, protocol: object = None) -> None:
+                created_orig_protocols.append(protocol)
+                self.protocol = protocol
+
+        class FakeTruststoreSSLContext(FakeOrigSSLContext):
             load_default_certs = orig_load_default_certs
+
+            def __init__(self, protocol: object = None) -> None:
+                created_truststore_protocols.append(protocol)
+                self.protocol = protocol
+                self.verify_mode = ssl.CERT_NONE
+                self.check_hostname = False
+
+        def fake_inject_into_ssl() -> None:
+            launch_backend.ssl.SSLContext = FakeTruststoreSSLContext
 
         fake_truststore = types.SimpleNamespace(
             SSLContext=FakeTruststoreSSLContext,
-            inject_into_ssl=mock.Mock(),
+            inject_into_ssl=mock.Mock(side_effect=fake_inject_into_ssl),
         )
         fake_certifi = mock.Mock()
         original_create_default_context = mock.Mock(
@@ -188,7 +202,9 @@ class StartupHeartbeatTests(unittest.TestCase):
                     "create_default_context",
                     original_create_default_context,
                 ):
-                    with mock.patch.object(launch_backend.ssl, "SSLContext", fake_ssl_cls):
+                    with mock.patch.object(
+                        launch_backend.ssl, "SSLContext", FakeOrigSSLContext
+                    ):
                         with mock.patch.dict(
                             "sys.modules",
                             {"truststore": fake_truststore, "certifi": fake_certifi},
@@ -202,25 +218,137 @@ class StartupHeartbeatTests(unittest.TestCase):
                             # Guarded truststore.SSLContext.load_default_certs skips SERVER_AUTH
                             # (avoiding CPython OpenSSL Windows system-store load) while keeping
                             # CLIENT_AUTH intact.
-                            ts_instance = FakeTruststoreSSLContext()
-                            ts_instance.load_default_certs(ssl.Purpose.SERVER_AUTH)
+                            ctx.load_default_certs(ssl.Purpose.SERVER_AUTH)
                             orig_load_default_certs.assert_not_called()
-                            ts_instance.load_default_certs(ssl.Purpose.CLIENT_AUTH)
+                            ctx.load_default_certs(ssl.Purpose.CLIENT_AUTH)
                             orig_load_default_certs.assert_called_once_with(
-                                ts_instance, ssl.Purpose.CLIENT_AUTH
+                                ctx, ssl.Purpose.CLIENT_AUTH
                             )
 
         fake_truststore.inject_into_ssl.assert_called_once_with()
         self.assertTrue(launch_backend._TRUSTSTORE_INJECTED)
         self.assertIs(first_patched, second_patched)
         self.assertIsNotNone(launch_backend._ORIGINAL_CREATE_DEFAULT_CONTEXT)
-        self.assertIs(ctx, fake_ctx)
-        fake_ssl_cls.assert_called_once_with(ssl.PROTOCOL_TLS_CLIENT)
-        self.assertEqual(fake_ctx.verify_mode, ssl.CERT_REQUIRED)
-        self.assertTrue(fake_ctx.check_hostname)
-        fake_ctx.load_default_certs.assert_not_called()
+        self.assertIs(type(ctx), FakeTruststoreSSLContext)
+        self.assertEqual(created_truststore_protocols, [ssl.PROTOCOL_TLS_CLIENT])
+        self.assertEqual(created_orig_protocols, [])
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(ctx.check_hostname)
         original_create_default_context.assert_not_called()
         fake_certifi.where.assert_not_called()
+
+    def test_windows_ssl_context_keeps_original_ssl_context_for_server_tls(
+        self,
+    ) -> None:
+        orig_ssl_context = ssl.SSLContext
+        orig_create_default_context = ssl.create_default_context
+        orig_ts_load = mock.Mock()
+
+        class FakeTruststoreSSLContext(orig_ssl_context):
+            def __init__(self, protocol: object = ssl.PROTOCOL_TLS_CLIENT) -> None:
+                self._protocol = protocol
+
+            load_default_certs = orig_ts_load
+
+        def fake_inject_into_ssl() -> None:
+            launch_backend.ssl.SSLContext = FakeTruststoreSSLContext
+
+        fake_truststore = types.SimpleNamespace(
+            SSLContext=FakeTruststoreSSLContext,
+            inject_into_ssl=mock.Mock(side_effect=fake_inject_into_ssl),
+        )
+
+        with mock.patch.object(launch_backend.sys, "platform", "win32"):
+            with mock.patch.dict(
+                launch_backend.os.environ,
+                {"SSL_CERT_FILE": "", "SSL_CERT_DIR": ""},
+                clear=False,
+            ):
+                with mock.patch.object(
+                    launch_backend.ssl,
+                    "create_default_context",
+                    orig_create_default_context,
+                ):
+                    with mock.patch.object(
+                        launch_backend.ssl, "SSLContext", orig_ssl_context
+                    ):
+                        with mock.patch.dict(
+                            "sys.modules",
+                            {"truststore": fake_truststore, "certifi": None},
+                        ):
+                            launch_backend.configure_windows_safe_default_ssl_context()
+
+                            # Server-side TLS contexts must use the original stdlib SSLContext,
+                            # never truststore.SSLContext, and stdlib property setters must not
+                            # recurse through super(SSLContext, SSLContext).
+                            server_from_default = (
+                                launch_backend.ssl.create_default_context(
+                                    ssl.Purpose.CLIENT_AUTH
+                                )
+                            )
+                            server_direct = launch_backend.ssl.SSLContext(
+                                ssl.PROTOCOL_TLS_SERVER
+                            )
+                            server_kw = launch_backend.ssl.SSLContext(
+                                protocol=ssl.PROTOCOL_TLS_SERVER
+                            )
+                            server_from_default.minimum_version = ssl.TLSVersion.TLSv1_2
+                            server_from_default.options |= ssl.OP_NO_COMPRESSION
+                            server_from_default.verify_mode = ssl.CERT_NONE
+
+                            # Subclassing ssl.SSLContext after patching must also keep working.
+                            class CustomServerContext(launch_backend.ssl.SSLContext):
+                                pass
+
+                            custom_ctx = CustomServerContext(ssl.PROTOCOL_TLS_SERVER)
+                            custom_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+
+                            # Outbound client TLS contexts must use truststore.SSLContext.
+                            client_from_default = (
+                                launch_backend.ssl.create_default_context()
+                            )
+                            client_direct = launch_backend.ssl.SSLContext(
+                                ssl.PROTOCOL_TLS_CLIENT
+                            )
+                            client_kw = launch_backend.ssl.SSLContext(
+                                protocol=ssl.PROTOCOL_TLS_CLIENT
+                            )
+
+                            # isinstance / issubclass checks work for both original and truststore.
+                            for ctx in (
+                                server_from_default,
+                                server_direct,
+                                server_kw,
+                                custom_ctx,
+                                client_from_default,
+                                client_direct,
+                                client_kw,
+                            ):
+                                self.assertIsInstance(ctx, launch_backend.ssl.SSLContext)
+                            self.assertTrue(
+                                issubclass(orig_ssl_context, launch_backend.ssl.SSLContext)
+                            )
+                            self.assertTrue(
+                                issubclass(
+                                    FakeTruststoreSSLContext,
+                                    launch_backend.ssl.SSLContext,
+                                )
+                            )
+                            self.assertTrue(
+                                issubclass(
+                                    CustomServerContext, launch_backend.ssl.SSLContext
+                                )
+                            )
+
+        for server_ctx in (server_from_default, server_direct, server_kw):
+            self.assertIs(type(server_ctx), orig_ssl_context)
+            self.assertNotIsInstance(server_ctx, FakeTruststoreSSLContext)
+        self.assertIs(type(custom_ctx), CustomServerContext)
+        self.assertNotIsInstance(custom_ctx, FakeTruststoreSSLContext)
+
+        for client_ctx in (client_from_default, client_direct, client_kw):
+            self.assertIs(type(client_ctx), FakeTruststoreSSLContext)
+        orig_ts_load.assert_not_called()
 
     def test_windows_ssl_context_truststore_path_still_forwards_explicit_ca_and_client_auth(
         self,
@@ -228,7 +356,13 @@ class StartupHeartbeatTests(unittest.TestCase):
         sentinel_context = mock.Mock(spec=ssl.SSLContext)
         original_create_default_context = mock.Mock(return_value=sentinel_context)
         fake_truststore = types.SimpleNamespace(
-            SSLContext=type("FakeTruststoreSSLContext", (), {"load_default_certs": lambda self, purpose=ssl.Purpose.SERVER_AUTH: None}),
+            SSLContext=type(
+                "FakeTruststoreSSLContext",
+                (),
+                {
+                    "load_default_certs": lambda self, purpose=ssl.Purpose.SERVER_AUTH: None
+                },
+            ),
             inject_into_ssl=mock.Mock(),
         )
 
@@ -243,17 +377,20 @@ class StartupHeartbeatTests(unittest.TestCase):
                     "create_default_context",
                     original_create_default_context,
                 ):
-                    with mock.patch.dict(
-                        "sys.modules",
-                        {"truststore": fake_truststore, "certifi": None},
+                    with mock.patch.object(
+                        launch_backend.ssl, "SSLContext", ssl.SSLContext
                     ):
-                        launch_backend.configure_windows_safe_default_ssl_context()
-                        explicit_ctx = launch_backend.ssl.create_default_context(
-                            cafile="custom.pem"
-                        )
-                        client_ctx = launch_backend.ssl.create_default_context(
-                            ssl.Purpose.CLIENT_AUTH
-                        )
+                        with mock.patch.dict(
+                            "sys.modules",
+                            {"truststore": fake_truststore, "certifi": None},
+                        ):
+                            launch_backend.configure_windows_safe_default_ssl_context()
+                            explicit_ctx = launch_backend.ssl.create_default_context(
+                                cafile="custom.pem"
+                            )
+                            client_ctx = launch_backend.ssl.create_default_context(
+                                ssl.Purpose.CLIENT_AUTH
+                            )
 
         self.assertIs(explicit_ctx, sentinel_context)
         self.assertIs(client_ctx, sentinel_context)
@@ -292,8 +429,19 @@ class StartupHeartbeatTests(unittest.TestCase):
                 "custom-bundle.pem",
                 "/custom/certs",
             ),
+            (
+                {"SSL_CERT_FILE": "  custom-bundle.pem  ", "SSL_CERT_DIR": ""},
+                "  custom-bundle.pem  ",
+                None,
+            ),
+            (
+                {"SSL_CERT_FILE": "", "SSL_CERT_DIR": "  /custom/certs  "},
+                None,
+                "  /custom/certs  ",
+            ),
         ):
             with self.subTest(env_patch=env_patch):
+                launch_backend._ORIGINAL_SSL_CONTEXT = None
                 launch_backend._ORIGINAL_CREATE_DEFAULT_CONTEXT = None
                 launch_backend._TRUSTSTORE_INJECTED = False
                 sentinel_context = mock.Mock(spec=ssl.SSLContext)
@@ -364,6 +512,174 @@ class StartupHeartbeatTests(unittest.TestCase):
                         patched_context = launch_backend.ssl.create_default_context()
 
         self.assertFalse(launch_backend._TRUSTSTORE_INJECTED)
+        self.assertIs(patched_context, sentinel_context)
+        original_create_default_context.assert_called_once_with(
+            ssl.Purpose.SERVER_AUTH,
+            cafile="certifi.pem",
+            capath=None,
+            cadata=None,
+        )
+
+    def test_windows_ssl_context_rolls_back_partial_truststore_injection_on_failure(
+        self,
+    ) -> None:
+        orig_ssl_context = ssl.SSLContext
+        pre_urllib3_ssl_context = type("PreUrllib3SSLContext", (), {})
+        pre_requests_context = object()
+
+        class FakeTruststoreSSLContext:
+            def __init__(self, protocol: object = None) -> None:
+                self.protocol = protocol
+
+            def load_default_certs(
+                self, purpose: ssl.Purpose = ssl.Purpose.SERVER_AUTH
+            ) -> None:
+                return None
+
+        fake_urllib3_ssl = types.SimpleNamespace(SSLContext=pre_urllib3_ssl_context)
+        fake_requests_adapters = types.SimpleNamespace(
+            _preloaded_ssl_context=pre_requests_context
+        )
+
+        def partially_mutating_inject() -> None:
+            launch_backend.ssl.SSLContext = FakeTruststoreSSLContext
+            fake_urllib3_ssl.SSLContext = FakeTruststoreSSLContext
+            fake_requests_adapters._preloaded_ssl_context = FakeTruststoreSSLContext(
+                ssl.PROTOCOL_TLS_CLIENT
+            )
+            raise RuntimeError("boom halfway through injection")
+
+        fake_truststore = types.SimpleNamespace(
+            SSLContext=FakeTruststoreSSLContext,
+            inject_into_ssl=mock.Mock(side_effect=partially_mutating_inject),
+            extract_from_ssl=mock.Mock(
+                side_effect=RuntimeError("extract failed too")
+            ),
+        )
+        sentinel_context = mock.Mock(spec=ssl.SSLContext)
+        original_create_default_context = mock.Mock(return_value=sentinel_context)
+        fake_certifi = mock.Mock()
+        fake_certifi.where.return_value = "certifi.pem"
+
+        with mock.patch.object(launch_backend.sys, "platform", "win32"):
+            with mock.patch.dict(
+                launch_backend.os.environ,
+                {"SSL_CERT_FILE": "", "SSL_CERT_DIR": ""},
+                clear=False,
+            ):
+                with mock.patch.object(
+                    launch_backend.ssl,
+                    "create_default_context",
+                    original_create_default_context,
+                ):
+                    with mock.patch.object(
+                        launch_backend.ssl, "SSLContext", orig_ssl_context
+                    ):
+                        with mock.patch.dict(
+                            "sys.modules",
+                            {
+                                "truststore": fake_truststore,
+                                "certifi": fake_certifi,
+                                "urllib3.util.ssl_": fake_urllib3_ssl,
+                                "requests.adapters": fake_requests_adapters,
+                            },
+                        ):
+                            launch_backend.configure_windows_safe_default_ssl_context()
+                            restored_ssl_context = launch_backend.ssl.SSLContext
+                            patched_context = (
+                                launch_backend.ssl.create_default_context()
+                            )
+
+        fake_truststore.extract_from_ssl.assert_called_once_with()
+        self.assertFalse(launch_backend._TRUSTSTORE_INJECTED)
+        self.assertIsNone(launch_backend._ORIGINAL_SSL_CONTEXT)
+        self.assertIs(restored_ssl_context, orig_ssl_context)
+        self.assertIs(fake_urllib3_ssl.SSLContext, pre_urllib3_ssl_context)
+        self.assertIs(
+            fake_requests_adapters._preloaded_ssl_context, pre_requests_context
+        )
+        self.assertIs(patched_context, sentinel_context)
+        original_create_default_context.assert_called_once_with(
+            ssl.Purpose.SERVER_AUTH,
+            cafile="certifi.pem",
+            capath=None,
+            cadata=None,
+        )
+
+    def test_windows_ssl_context_rolls_back_consumers_imported_during_failed_injection(
+        self,
+    ) -> None:
+        orig_ssl_context = ssl.SSLContext
+
+        class FakeTruststoreSSLContext:
+            def __init__(self, protocol: object = None) -> None:
+                self.protocol = protocol
+
+            def load_default_certs(
+                self, purpose: ssl.Purpose = ssl.Purpose.SERVER_AUTH
+            ) -> None:
+                return None
+
+        orig_ts_load_default_certs = FakeTruststoreSSLContext.load_default_certs
+        late_urllib3_ssl = types.SimpleNamespace(SSLContext=FakeTruststoreSSLContext)
+        late_requests_adapters = types.SimpleNamespace(
+            _preloaded_ssl_context=FakeTruststoreSSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        )
+
+        def inject_that_loads_consumers() -> None:
+            launch_backend.ssl.SSLContext = FakeTruststoreSSLContext
+            launch_backend.sys.modules["urllib3.util.ssl_"] = late_urllib3_ssl
+            launch_backend.sys.modules["requests.adapters"] = late_requests_adapters
+
+        fake_truststore = types.SimpleNamespace(
+            SSLContext=FakeTruststoreSSLContext,
+            inject_into_ssl=mock.Mock(side_effect=inject_that_loads_consumers),
+        )
+        sentinel_context = mock.Mock(spec=ssl.SSLContext)
+        original_create_default_context = mock.Mock(return_value=sentinel_context)
+        fake_certifi = mock.Mock()
+        fake_certifi.where.return_value = "certifi.pem"
+
+        with mock.patch.object(launch_backend.sys, "platform", "win32"):
+            with mock.patch.dict(
+                launch_backend.os.environ,
+                {"SSL_CERT_FILE": "", "SSL_CERT_DIR": ""},
+                clear=False,
+            ):
+                with mock.patch.object(
+                    launch_backend.ssl,
+                    "create_default_context",
+                    original_create_default_context,
+                ):
+                    with mock.patch.object(
+                        launch_backend.ssl, "SSLContext", orig_ssl_context
+                    ):
+                        with mock.patch.object(
+                            launch_backend,
+                            "_install_client_only_ssl_context",
+                            side_effect=RuntimeError("wrapper install failed"),
+                        ):
+                            with mock.patch.dict(
+                                "sys.modules",
+                                {"truststore": fake_truststore, "certifi": fake_certifi},
+                            ):
+                                launch_backend.sys.modules.pop("urllib3.util.ssl_", None)
+                                launch_backend.sys.modules.pop("requests.adapters", None)
+                                launch_backend.configure_windows_safe_default_ssl_context()
+                                restored_ssl_context = launch_backend.ssl.SSLContext
+                                patched_context = (
+                                    launch_backend.ssl.create_default_context()
+                                )
+
+        self.assertFalse(launch_backend._TRUSTSTORE_INJECTED)
+        self.assertIsNone(launch_backend._ORIGINAL_SSL_CONTEXT)
+        self.assertIsNone(launch_backend._ORIGINAL_TRUSTSTORE_LOAD_DEFAULT_CERTS)
+        self.assertIs(restored_ssl_context, orig_ssl_context)
+        self.assertIs(late_urllib3_ssl.SSLContext, orig_ssl_context)
+        self.assertIsNone(late_requests_adapters._preloaded_ssl_context)
+        self.assertIs(
+            FakeTruststoreSSLContext.load_default_certs, orig_ts_load_default_certs
+        )
         self.assertIs(patched_context, sentinel_context)
         original_create_default_context.assert_called_once_with(
             ssl.Purpose.SERVER_AUTH,

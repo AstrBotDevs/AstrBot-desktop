@@ -124,6 +124,8 @@ def preload_windows_runtime_dlls() -> None:
                     continue
 
 
+_UNSET = object()
+_ORIGINAL_SSL_CONTEXT = None
 _ORIGINAL_CREATE_DEFAULT_CONTEXT = None
 _ORIGINAL_TRUSTSTORE_LOAD_DEFAULT_CERTS = None
 _TRUSTSTORE_INJECTED = False
@@ -132,8 +134,9 @@ _TRUSTSTORE_INJECTED = False
 def _get_explicit_ssl_cert_env() -> tuple[str | None, str | None]:
     # OpenSSL reads SSL_CERT_FILE and SSL_CERT_DIR from the process environment
     # independently of Python's -E / -I (ignore_environment) flags.
-    cafile = os.environ.get("SSL_CERT_FILE", "").strip() or None
-    capath = os.environ.get("SSL_CERT_DIR", "").strip() or None
+    # Preserve exact non-empty values (including leading/trailing whitespace).
+    cafile = os.environ.get("SSL_CERT_FILE") or None
+    capath = os.environ.get("SSL_CERT_DIR") or None
     return cafile, capath
 
 
@@ -171,6 +174,198 @@ def _patch_truststore_load_default_certs(truststore_module: object) -> None:
     setattr(ctx_cls, "load_default_certs", safe_load_default_certs)
 
 
+def _make_client_only_ssl_context_class(
+    orig_ssl_context: object,
+    truststore_ssl_context: object,
+) -> type:
+    """Create an ssl.SSLContext dispatcher that routes only PROTOCOL_TLS_CLIENT
+    to truststore while keeping the original stdlib SSLContext for server-side
+    and protocol-agnostic TLS contexts.
+
+    Inheriting directly from orig_ssl_context.__bases__ (_ssl._SSLContext) rather
+    than orig_ssl_context avoids RecursionError in stdlib ssl.SSLContext property
+    setters that evaluate super(SSLContext, SSLContext) through module globals.
+    """
+    if not callable(orig_ssl_context):
+        raise TypeError("ssl.SSLContext is not callable")
+    if not callable(truststore_ssl_context):
+        raise TypeError("truststore.SSLContext is not callable")
+
+    orig_is_type = isinstance(orig_ssl_context, type)
+    bases = (
+        orig_ssl_context.__bases__
+        if orig_is_type and orig_ssl_context.__bases__
+        else (object,)
+    )
+    base_meta = type(orig_ssl_context) if orig_is_type else type
+    type_targets = tuple(
+        cls
+        for cls in (orig_ssl_context, truststore_ssl_context)
+        if isinstance(cls, type)
+    )
+    dispatcher_cls: type | None = None
+
+    class _ClientTruststoreSSLContextMeta(base_meta):
+        def __new__(
+            mcs: type,
+            name: str,
+            cls_bases: tuple[type, ...],
+            namespace: dict[str, object],
+            **kwargs: object,
+        ) -> type:
+            if (
+                dispatcher_cls is not None
+                and dispatcher_cls in cls_bases
+                and orig_is_type
+            ):
+                remapped_bases = tuple(
+                    orig_ssl_context if base is dispatcher_cls else base
+                    for base in cls_bases
+                )
+                return base_meta(name, remapped_bases, namespace, **kwargs)
+            return super().__new__(mcs, name, cls_bases, namespace, **kwargs)
+
+        def __call__(
+            cls,
+            protocol: object = _UNSET,
+            *args: object,
+            **kwargs: object,
+        ) -> object:
+            if cls is dispatcher_cls:
+                if protocol == ssl.PROTOCOL_TLS_CLIENT and not args and not kwargs:
+                    return truststore_ssl_context(protocol)
+                if protocol is _UNSET:
+                    return orig_ssl_context(*args, **kwargs)
+                return orig_ssl_context(protocol, *args, **kwargs)
+            if protocol is _UNSET:
+                return super().__call__(*args, **kwargs)
+            return super().__call__(protocol, *args, **kwargs)
+
+        def __instancecheck__(cls, instance: object) -> bool:
+            if cls is dispatcher_cls:
+                return super().__instancecheck__(instance) or (
+                    bool(type_targets) and isinstance(instance, type_targets)
+                )
+            return super().__instancecheck__(instance)
+
+        def __subclasscheck__(cls, subclass: type) -> bool:
+            if cls is dispatcher_cls:
+                return super().__subclasscheck__(subclass) or (
+                    bool(type_targets) and issubclass(subclass, type_targets)
+                )
+            return super().__subclasscheck__(subclass)
+
+        def __getattr__(cls, name: str) -> object:
+            return getattr(orig_ssl_context, name)
+
+    dispatcher_cls = _ClientTruststoreSSLContextMeta(
+        getattr(orig_ssl_context, "__name__", "SSLContext"),
+        bases,
+        {
+            "__module__": getattr(orig_ssl_context, "__module__", ssl.__name__),
+            "__qualname__": getattr(orig_ssl_context, "__qualname__", "SSLContext"),
+        },
+    )
+    return dispatcher_cls
+
+
+def _install_client_only_ssl_context(
+    orig_ssl_context: object,
+    truststore_module: object,
+) -> None:
+    truststore_ssl_context = getattr(truststore_module, "SSLContext", None)
+    if not callable(truststore_ssl_context):
+        raise AttributeError("truststore.SSLContext is not callable")
+    ssl.SSLContext = _make_client_only_ssl_context_class(  # type: ignore[misc]
+        orig_ssl_context,
+        truststore_ssl_context,
+    )
+
+
+def _snapshot_ssl_injection_state(truststore_module: object) -> dict[str, object]:
+    urllib3_ssl = sys.modules.get("urllib3.util.ssl_")
+    requests_adapters = sys.modules.get("requests.adapters")
+    truststore_ctx_cls = getattr(truststore_module, "SSLContext", None)
+    return {
+        "ssl_context": ssl.SSLContext,
+        "urllib3_ssl_context": (
+            getattr(urllib3_ssl, "SSLContext", _UNSET)
+            if urllib3_ssl is not None
+            else _UNSET
+        ),
+        "requests_preloaded_ssl_context": (
+            getattr(requests_adapters, "_preloaded_ssl_context", _UNSET)
+            if requests_adapters is not None
+            else _UNSET
+        ),
+        "truststore_load_default_certs": (
+            getattr(truststore_ctx_cls, "load_default_certs", _UNSET)
+            if truststore_ctx_cls is not None
+            else _UNSET
+        ),
+        "orig_truststore_load_default_certs": _ORIGINAL_TRUSTSTORE_LOAD_DEFAULT_CERTS,
+    }
+
+
+def _rollback_ssl_injection_state(
+    snapshot: dict[str, object],
+    truststore_module: object,
+) -> None:
+    global _ORIGINAL_TRUSTSTORE_LOAD_DEFAULT_CERTS
+
+    extract_from_ssl = getattr(truststore_module, "extract_from_ssl", None)
+    if callable(extract_from_ssl):
+        try:
+            extract_from_ssl()
+        except Exception:
+            pass
+
+    pre_ssl_context = snapshot["ssl_context"]
+    ssl.SSLContext = pre_ssl_context  # type: ignore[misc]
+
+    urllib3_ssl = sys.modules.get("urllib3.util.ssl_")
+    if urllib3_ssl is not None:
+        if snapshot["urllib3_ssl_context"] is not _UNSET:
+            setattr(urllib3_ssl, "SSLContext", snapshot["urllib3_ssl_context"])
+        elif hasattr(urllib3_ssl, "SSLContext"):
+            setattr(urllib3_ssl, "SSLContext", pre_ssl_context)
+
+    truststore_ctx_cls = getattr(truststore_module, "SSLContext", None)
+    requests_adapters = sys.modules.get("requests.adapters")
+    if requests_adapters is not None:
+        if snapshot["requests_preloaded_ssl_context"] is not _UNSET:
+            setattr(
+                requests_adapters,
+                "_preloaded_ssl_context",
+                snapshot["requests_preloaded_ssl_context"],
+            )
+        elif hasattr(requests_adapters, "_preloaded_ssl_context"):
+            current_preloaded = getattr(
+                requests_adapters, "_preloaded_ssl_context", None
+            )
+            if (
+                current_preloaded is not None
+                and isinstance(truststore_ctx_cls, type)
+                and isinstance(current_preloaded, truststore_ctx_cls)
+            ):
+                setattr(requests_adapters, "_preloaded_ssl_context", None)
+
+    saved_load_default_certs = snapshot["truststore_load_default_certs"]
+    if (
+        truststore_ctx_cls is not None
+        and saved_load_default_certs is not _UNSET
+        and getattr(truststore_ctx_cls, "load_default_certs", _UNSET)
+        is not saved_load_default_certs
+    ):
+        try:
+            setattr(truststore_ctx_cls, "load_default_certs", saved_load_default_certs)
+        except Exception:
+            pass
+    _ORIGINAL_TRUSTSTORE_LOAD_DEFAULT_CERTS = snapshot[
+        "orig_truststore_load_default_certs"
+    ]
+
+
 def _create_truststore_default_server_auth_context() -> ssl.SSLContext:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.verify_mode = ssl.CERT_REQUIRED
@@ -186,15 +381,16 @@ def _create_truststore_default_server_auth_context() -> ssl.SSLContext:
 # 1. When SSL_CERT_FILE or SSL_CERT_DIR is configured, skip truststore so custom
 #    CA roots are honored, and forward those paths explicitly to
 #    ssl.create_default_context to avoid OpenSSL's implicit Windows store load.
-# 2. Otherwise prefer truststore so Python verifies certificates via Windows
-#    CryptoAPI, while keeping both a safe create_default_context wrapper and a
-#    SERVER_AUTH load_default_certs guard active so callers (including aiohttp at
+# 2. Otherwise prefer truststore for outbound client TLS contexts (while keeping
+#    the original stdlib ssl.SSLContext for server-side TLS such as the HTTPS
+#    dashboard), with both a safe create_default_context wrapper and a
+#    SERVER_AUTH load_default_certs guard so callers (including aiohttp at
 #    import time) never re-enter CPython's OpenSSL Windows system-store loader.
-# 3. Fall back to patching ssl.create_default_context with certifi when
-#    truststore is unavailable/fails and neither caller CA args nor
-#    SSL_CERT_FILE / SSL_CERT_DIR are set.
+# 3. Roll back all pre-injection SSL hooks atomically and fall back to patching
+#    ssl.create_default_context with certifi when truststore is unavailable or
+#    fails and neither caller CA args nor SSL_CERT_FILE / SSL_CERT_DIR are set.
 def configure_windows_safe_default_ssl_context() -> None:
-    global _ORIGINAL_CREATE_DEFAULT_CONTEXT, _TRUSTSTORE_INJECTED
+    global _ORIGINAL_SSL_CONTEXT, _ORIGINAL_CREATE_DEFAULT_CONTEXT, _TRUSTSTORE_INJECTED
     if sys.platform != "win32":
         return
     if _ORIGINAL_CREATE_DEFAULT_CONTEXT is not None:
@@ -204,18 +400,24 @@ def configure_windows_safe_default_ssl_context() -> None:
     if not has_explicit_ssl_cert_env and not _TRUSTSTORE_INJECTED:
         try:
             import truststore
-
-            truststore.inject_into_ssl()
-            _patch_truststore_load_default_certs(truststore)
         except ImportError:
-            pass
-        except Exception as exc:
-            print(
-                f"[ssl-context] truststore injection failed ({exc.__class__.__name__}: {exc}); falling back to certifi",
-                file=sys.stderr,
-            )
-        else:
-            _TRUSTSTORE_INJECTED = True
+            truststore = None
+
+        if truststore is not None:
+            snapshot = _snapshot_ssl_injection_state(truststore)
+            try:
+                truststore.inject_into_ssl()
+                _patch_truststore_load_default_certs(truststore)
+                _install_client_only_ssl_context(snapshot["ssl_context"], truststore)
+            except Exception as exc:
+                _rollback_ssl_injection_state(snapshot, truststore)
+                print(
+                    f"[ssl-context] truststore injection failed ({exc.__class__.__name__}: {exc}); falling back to certifi",
+                    file=sys.stderr,
+                )
+            else:
+                _ORIGINAL_SSL_CONTEXT = snapshot["ssl_context"]
+                _TRUSTSTORE_INJECTED = True
 
     try:
         import certifi
