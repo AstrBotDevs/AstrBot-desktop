@@ -1,63 +1,42 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
+const execFileAsync = promisify(execFile);
 const scriptPath = new URL('../../src-tauri/windows/kill-backend-processes.ps1', import.meta.url);
 const scriptFilePath = fileURLToPath(scriptPath);
 const hookPath = new URL('../../src-tauri/windows/nsis-installer-hooks.nsh', import.meta.url);
 
 function extractNsisMacroBody(source, macroName) {
   const lines = source.split('\n');
-  const startPattern = new RegExp(`^\\s*!macro\\s+${macroName}(?:\\s|$)`, 'i');
-  const endPattern = /^\s*!macroend\b/i;
-  const startIdx = lines.findIndex((line) => startPattern.test(line));
-
+  const startIdx = lines.findIndex((line) => new RegExp(`^\\s*!macro\\s+${macroName}(?:\\s|$)`, 'i').test(line));
   assert.notEqual(startIdx, -1, `Expected NSIS macro ${macroName} to exist`);
-
-  const endIdx = lines.findIndex((line, index) => index > startIdx && endPattern.test(line));
-
+  const endIdx = lines.findIndex((line, index) => index > startIdx && /^\s*!macroend\b/i.test(line));
   assert.notEqual(endIdx, -1, `Expected end of NSIS macro ${macroName}`);
   return lines.slice(startIdx + 1, endIdx).map((line) => line.trim());
 }
 
 function getNsisDefineValue(source, defineName) {
   const targetDefinePattern = new RegExp(`^!define\\s+${defineName}(?:\\s+(.+))?$`, 'i');
-  const definePattern = new RegExp(
-    `^!define\\s+${defineName}\\s+("([^"\\s]+)"|'([^'\\s]+)'|([^"'\\n\\s]+))$`,
-    'i'
-  );
-
+  const definePattern = new RegExp(`^!define\\s+${defineName}\\s+("([^"\\s]+)"|'([^'\\s]+)'|([^"'\\n\\s]+))$`, 'i');
   for (const line of source.split('\n')) {
-    const trimmedLine = line.trim();
-    const targetMatch = trimmedLine.match(targetDefinePattern);
-
-    if (!targetMatch) {
-      continue;
-    }
-
-    const match = trimmedLine.match(definePattern);
-
-    if (!match) {
-      throw new Error(`Expected NSIS define ${defineName} to have a simple literal value`);
-    }
-
-    const value = match[2] ?? match[3] ?? match[4];
-    if (!value) {
-      throw new Error(`Expected NSIS define ${defineName} to have a simple literal value`);
-    }
+    const trimmed = line.trim();
+    if (!targetDefinePattern.test(trimmed)) continue;
+    const match = trimmed.match(definePattern);
+    const value = match?.[2] ?? match?.[3] ?? match?.[4];
+    if (!value) throw new Error(`Expected NSIS define ${defineName} to have a simple literal value`);
     return value;
   }
-
   return undefined;
 }
 
 test('extractNsisMacroBody tolerates macro keyword casing and macroend comments', () => {
   const source = `!MACRO NSIS_RUN_BACKEND_CLEANUP optional\nStrCpy $1 "foo"\n!MacroEnd ; end`;
-
   assert.deepEqual(extractNsisMacroBody(source, 'NSIS_RUN_BACKEND_CLEANUP'), ['StrCpy $1 "foo"']);
 });
 
@@ -72,56 +51,48 @@ test('getNsisDefineValue fails clearly on unsupported target define syntax', () 
   );
 });
 
-test('windows cleanup script emits diagnostic logging for install root and process termination', async () => {
+test('windows cleanup script emits diagnostic logging and keeps stop helper return pure boolean', async () => {
   const source = await readFile(scriptPath, 'utf8');
-
   assert.match(source, /Write-Output\s+"\[astrbot-installer\]\s+install root:/);
   assert.match(source, /Write-Output\s+"\[astrbot-installer\]\s+matched process:/);
-  assert.match(
-    source,
-    /Write-Information\s+"\[astrbot-installer\]\s+stopping process:.*-InformationAction\s+Continue/
-  );
-  const stopFnMatch = source.match(
-    /function Stop-VerifiedTargetProcess[\s\S]*?(?=\r?\nif \(\$MyInvocation\.InvocationName)/
-  );
-  assert.ok(stopFnMatch, 'Expected Stop-VerifiedTargetProcess function body');
-  assert.doesNotMatch(stopFnMatch[0], /\bWrite-Output\b/);
+  assert.match(source, /Write-Information\s+"\[astrbot-installer\]\s+stopping process:.*-InformationAction\s+Continue/);
+  const stopFnsMatch = source.match(/function Invoke-StopVerifiedTargetProcess[\s\S]*?(?=\r?\nfunction Invoke-BackendCleanup)/);
+  assert.ok(stopFnsMatch, 'Expected stop helper function bodies');
+  assert.doesNotMatch(stopFnsMatch[0], /\bWrite-Output\b/);
 });
 
-test('windows cleanup script only matches processes under the provided install root', async () => {
+test('windows cleanup script only matches processes canonically under the provided install root', async () => {
   const source = await readFile(scriptPath, 'utf8');
-
   assert.match(source, /function Test-IsUnderInstallRoot/);
   assert.match(source, /\$normalized -ieq \$installRoot/);
   assert.match(source, /\$normalized\.StartsWith\(\$installRootWithSep/);
 });
 
-test('windows cleanup script matches configured backend entrypoints, normalizes extended paths, and revalidates PIDs', async () => {
+test('windows cleanup script scopes to packaged entrypoints, uses pinned Win32 handles, and ignores inherited env overrides', async () => {
   const source = await readFile(scriptPath, 'utf8');
-
-  assert.match(source, /function Test-IsTargetBackendProcess/);
-  assert.match(source, /function Split-ShlexArguments/);
-  assert.match(source, /function Get-PythonScriptPath/);
-  assert.match(source, /function Get-BackendCommandLaunchInfo/);
-  assert.match(source, /function Get-AllowedBackendScriptPaths/);
-  assert.match(source, /function Resolve-EffectiveBackendCwd/);
-  assert.match(source, /function Resolve-CanonicalPath/);
-  assert.match(source, /function Test-ProcessIdentityMatches/);
-  assert.match(source, /function Stop-VerifiedTargetProcess/);
-  assert.match(source, /"python3\.exe"/);
-  assert.match(
-    source,
-    /\$candidate\.StartsWith\('\\\\\?\\UNC\\',[\s\S]*?\$candidate\.Substring\(8\)[\s\S]*?\$candidate\.StartsWith\('\\\\\?\\',[\s\S]*?\$candidate\.Substring\(4\)/
-  );
-  assert.match(source, /\$liveProc\.WaitForExit\(/);
-  assert.match(source, /\$currentUtcTicks -ne \$expectedUtcTicks/);
-  assert.match(source, /launch_backend\.py/);
-  assert.match(source, /runtime-manifest\.json/);
-  assert.match(source, /ASTRBOT_BACKEND_CMD/);
+  for (const pattern of [
+    /function Test-IsTargetBackendProcess/,
+    /function Get-PythonScriptPath/,
+    /function Get-AllowedBackendScriptPaths/,
+    /function Resolve-CanonicalPath/,
+    /function Test-ProcessIdentityMatches/,
+    /function Stop-VerifiedTargetProcess/,
+    /"python3\.exe"/,
+    /QueryFullProcessImageNameW/,
+    /GetProcessTimes/,
+    /TerminateProcess/,
+    /WaitForSingleObject/,
+    /-cin\s+@\(/,
+    /launch_backend\.py/,
+    /runtime-manifest\.json/,
+  ]) {
+    assert.match(source, pattern);
+  }
+  assert.doesNotMatch(source, /ASTRBOT_BACKEND_CMD|ASTRBOT_BACKEND_CWD|ASTRBOT_SOURCE_DIR/);
 });
 
 if (process.platform === 'win32') {
-  test('windows cleanup script normalizes extended-length and drive-root paths in PowerShell', () => {
+  test('windows cleanup script normalizes extended-length and drive-root paths and fails closed on missing paths', () => {
     const escapedScript = scriptFilePath.replace(/'/g, "''");
     const psCommand = `
       . '${escapedScript}'
@@ -132,557 +103,401 @@ if (process.platform === 'win32') {
         @{ input = 'C:\\'; expected = 'C:\\' },
         @{ input = 'D:\\AstrBot\\'; expected = 'D:\\AstrBot' }
       )
-      foreach ($check in $checks) {
-        $actual = ConvertTo-NormalizedPath -PathValue $check.input
-        if ($actual -ine $check.expected) {
-          throw "ConvertTo-NormalizedPath('$($check.input)'): expected='$($check.expected)' actual='$actual'"
-        }
+      foreach ($c in $checks) {
+        $actual = ConvertTo-NormalizedPath -PathValue $c.input
+        if ($actual -ine $c.expected) { throw "ConvertTo-NormalizedPath('$($c.input)'): expected='$($c.expected)' actual='$actual'" }
       }
-      if ((Get-PathPrefixWithSeparator -NormalizedPath 'C:\\') -ine 'C:\\') {
-        throw 'drive root prefix must keep a single trailing separator'
-      }
-      if ((Get-PathPrefixWithSeparator -NormalizedPath 'D:\\AstrBot') -ine 'D:\\AstrBot\\') {
-        throw 'directory prefix must append a trailing separator'
-      }
-      $driveRootAllowed = @(Get-AllowedBackendScriptPaths -installRoot 'C:\\' -BackendCmd '' -BackendCwd '')
-      if ($driveRootAllowed -notcontains 'C:\\backend\\launch_backend.py') {
-        throw "drive-root install lost allowed path: $($driveRootAllowed -join ', ')"
-      }
-      if ($driveRootAllowed -notcontains 'C:\\_up_\\resources\\backend\\launch_backend.py') {
-        throw "drive-root install lost updater staging path: $($driveRootAllowed -join ', ')"
-      }
+      if ((Get-PathPrefixWithSeparator -NormalizedPath 'C:\\') -ine 'C:\\') { throw 'drive root prefix mismatch' }
+      if ((Get-PathPrefixWithSeparator -NormalizedPath 'D:\\AstrBot') -ine 'D:\\AstrBot\\') { throw 'dir prefix mismatch' }
+      if ((Resolve-CanonicalPath -PathValue 'C:\\') -ine 'C:\\') { throw 'canonical drive root mismatch' }
+      if ($null -ne (Resolve-CanonicalPath -PathValue 'C:\\astrbot-missing-9f7e6d5c\\launch_backend.py')) { throw 'missing path must fail closed' }
       Write-Output 'PASS:NORMALIZE'
     `;
-    const output = execFileSync(
-      'powershell.exe',
-      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psCommand],
-      { encoding: 'utf8' }
-    );
+    const output = execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psCommand], { encoding: 'utf8' });
     assert.match(output, /PASS:NORMALIZE/);
   });
 
-  test('windows cleanup script precise matching guards against false kills in PowerShell', () => {
-    const cases = [
-      {
-        root: 'D:\\AstrBot',
-        name: 'python.exe',
-        exe: 'D:\\AstrBot\\backend\\python\\python.exe',
-        cmd: '"D:\\AstrBot\\backend\\python\\python.exe" D:\\AstrBot\\backend\\launch_backend.py --webui-dir D:\\AstrBot\\webui',
-        expect: true,
-        label: 'standard packaged backend',
-      },
-      {
-        root: 'D:\\AstrBot',
-        name: 'python3.exe',
-        exe: 'D:\\AstrBot\\backend\\python\\python3.exe',
-        cmd: '"D:\\AstrBot\\backend\\python\\python3.exe" D:\\AstrBot\\backend\\launch_backend.py',
-        expect: true,
-        label: 'python3.exe packaged backend',
-      },
-      {
-        root: 'C:\\',
-        name: 'python.exe',
-        exe: 'C:\\backend\\python\\python.exe',
-        cmd: '"C:\\backend\\python\\python.exe" C:\\backend\\launch_backend.py',
-        expect: true,
-        label: 'drive-root packaged backend',
-      },
-      {
-        root: 'C:\\',
-        name: 'python.exe',
-        exe: 'D:\\backend\\python\\python.exe',
-        cmd: '"D:\\backend\\python\\python.exe" D:\\backend\\launch_backend.py',
-        expect: false,
-        label: 'different drive rejected for drive-root install',
-      },
-      {
-        root: 'D:\\AstrBot',
-        name: 'python.exe',
-        exe: 'D:\\AstrBot\\backend\\python\\python.exe',
-        cmd: '"\\\\?\\D:\\AstrBot\\backend\\python\\python.exe" \\\\?\\D:\\AstrBot\\backend\\launch_backend.py --webui-dir \\\\?\\D:\\AstrBot\\webui',
-        expect: true,
-        label: 'extended-length path prefix',
-      },
-      {
-        root: 'C:\\Program Files\\AstrBot',
-        name: 'python.exe',
-        exe: 'C:\\Program Files\\AstrBot\\backend\\python\\python.exe',
-        cmd: '"C:\\Program Files\\AstrBot\\backend\\python\\python.exe" "C:\\Program Files\\AstrBot\\backend\\launch_backend.py" --webui-dir "C:\\Program Files\\AstrBot\\webui"',
-        expect: true,
-        label: 'quoted install path with spaces',
-      },
-      {
-        root: 'D:\\AstrBot',
-        name: 'python.exe',
-        exe: '',
-        cmd: '"\\\\?\\D:\\AstrBot\\_up_\\resources\\backend\\python\\python.exe" -X utf8 -u "\\\\?\\D:\\AstrBot\\_up_\\resources\\backend\\launch_backend.py"',
-        expect: true,
-        label: 'updater staging with python flags',
-      },
-      {
-        root: 'D:\\AstrBot',
-        name: 'astrbot-desktop-tauri.exe',
-        exe: 'D:\\AstrBot\\astrbot-desktop-tauri.exe',
-        cmd: '"D:\\AstrBot\\astrbot-desktop-tauri.exe"',
-        expect: true,
-        label: 'desktop shell binary',
-      },
-      {
-        root: 'D:\\AstrBot',
-        name: 'python.exe',
-        exe: 'C:\\Python312\\python.exe',
-        cmd: '"D:\\AstrBot\\backend\\python\\python.exe" "D:\\AstrBot\\backend\\launch_backend.py"',
-        expect: false,
-        label: 'external executable path with in-root command line',
-      },
-      {
-        root: 'D:\\AstrBot',
-        name: 'astrbot.exe',
-        exe: 'C:\\Other\\astrbot.exe',
-        cmd: '"D:\\AstrBot\\astrbot.exe"',
-        expect: false,
-        label: 'external desktop binary with in-root argv0',
-      },
-      {
-        root: 'D:\\AstrBot',
-        name: 'python.exe',
-        exe: 'D:\\AstrBot\\backend\\python\\python.exe',
-        cmd: '"D:\\AstrBot\\backend\\python\\python.exe" "D:\\AstrBot\\plugins\\helper\\launch_backend.py"',
-        expect: false,
-        label: 'other same-named launch_backend.py inside install root',
-      },
-      {
-        root: 'D:\\AstrBot',
-        name: 'python.exe',
-        exe: 'D:\\AstrBot\\backend\\python\\python.exe',
-        cmd: '"D:\\AstrBot\\backend\\python\\python.exe" "D:\\AstrBot\\backend\\nested\\launch_backend.py"',
-        expect: false,
-        label: 'nested same-named launch_backend.py under backend dir',
-      },
-      {
-        root: 'D:\\AstrBot',
-        name: 'python.exe',
-        exe: 'D:\\AstrBot\\backend\\python\\python.exe',
-        cmd: 'D:\\AstrBot\\backend\\python\\python.exe -X utf8 D:\\Plugins\\example_plugin\\main.py --host 127.0.0.1',
-        expect: false,
-        label: 'plugin helper script',
-      },
-      {
-        root: 'D:\\AstrBot',
-        name: 'python.exe',
-        exe: 'D:\\AstrBot\\backend\\python\\python.exe',
-        cmd: '"D:\\AstrBot\\backend\\python\\python.exe" -m pytest -q tests/test_launch_backend.py',
-        expect: false,
-        label: 'pytest module invocation',
-      },
-      {
-        root: 'D:\\AstrBot',
-        name: 'python.exe',
-        exe: 'D:\\AstrBot\\backend\\python\\python.exe',
-        cmd: '"D:\\AstrBot\\backend\\python\\python.exe" -c "open(\'D:\\\\AstrBot\\\\backend\\\\launch_backend.py\')"',
-        expect: false,
-        label: 'inline -c code referencing launch_backend.py',
-      },
-      {
-        root: 'D:\\AstrBot',
-        name: 'python.exe',
-        exe: 'D:\\AstrBot\\backend\\python\\python.exe',
-        cmd: '"D:\\AstrBot\\backend\\python\\python.exe" D:\\Other\\launch_backend.py',
-        expect: false,
-        label: 'launch_backend.py outside install root',
-      },
-      {
-        root: 'D:\\AstrBot',
-        name: 'python.exe',
-        exe: 'D:\\AstrBot\\backend\\python\\python.exe',
-        cmd: '"D:\\AstrBot\\backend\\python\\python.exe" D:\\AstrBot\\backend\\launch_backend_fake.py',
-        expect: false,
-        label: 'similar filename inside install root',
-      },
-      {
-        root: 'D:\\AstrBot',
-        name: 'python.exe',
-        exe: 'D:\\AstrBot2\\backend\\python\\python.exe',
-        cmd: '"D:\\AstrBot2\\backend\\python\\python.exe" D:\\AstrBot2\\backend\\launch_backend.py',
-        expect: false,
-        label: 'sibling prefix directory',
-      },
-      {
-        root: 'D:\\AstrBot',
-        name: 'python.exe',
-        exe: 'D:\\AstrBot\\backend\\python\\python.exe',
-        cmd: '"D:\\AstrBot\\backend\\python\\python.exe" launch_backend.py',
-        expect: false,
-        label: 'relative script path without custom backend config',
-      },
-      {
-        root: 'D:\\AstrBot',
-        name: 'python.exe',
-        exe: 'D:\\AstrBot\\backend\\python\\python.exe',
-        cmd: '"D:\\AstrBot\\backend\\python\\python.exe"',
-        expect: false,
-        label: 'bare python without script',
-      },
-    ];
-    const escapedScript = scriptFilePath.replace(/'/g, "''");
-    const psCommand = `
-      . '${escapedScript}'
-      $cases = [Console]::In.ReadToEnd() | ConvertFrom-Json
-      $failures = @()
-      foreach ($c in $cases) {
-        $root = ConvertTo-NormalizedPath -PathValue $c.root
-        $rootSep = Get-PathPrefixWithSeparator -NormalizedPath $root
-        $allowed = @(Get-AllowedBackendScriptPaths -installRoot $root -BackendCmd '' -BackendCwd '')
-        $actual = Test-IsTargetBackendProcess -ProcessName $c.name -ExecutablePath $c.exe -CommandLine $c.cmd -installRoot $root -installRootWithSep $rootSep -AllowedScriptPaths $allowed -BackendCmd '' -BackendCwd ''
-        if ($actual -ne [bool]$c.expect) {
-          $failures += "$($c.label): expected=$($c.expect) actual=$actual"
-        }
-      }
-      if ($failures.Count -gt 0) {
-        Write-Error ($failures -join '; ')
-        exit 1
-      }
-      Write-Output "PASS:$($cases.Count)"
-    `;
-    const output = execFileSync(
-      'powershell.exe',
-      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psCommand],
-      { encoding: 'utf8', input: JSON.stringify(cases) }
-    );
-    assert.match(output, new RegExp(`PASS:${cases.length}`));
-  });
-
-  test('windows cleanup script honors manifest symlinks, env defaults, wrappers, relative CWDs, and strict PID identity', async () => {
-    const tempRoot = await mkdtemp(join(tmpdir(), 'astrbot-cleanup-test-'));
+  test('windows cleanup script precise matching guards against false kills and case-sensitive flags in PowerShell', async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), 'astrbot-cleanup-match-test-'));
     try {
-      const installRoot = join(tempRoot, 'install');
-      const directBackend = join(installRoot, 'backend');
-      const realEntryDir = join(directBackend, 'real_entry');
-      const stagingBackend = join(installRoot, '_up_', 'resources', 'backend');
-      const externalCwd = join(tempRoot, 'external_workspace');
-      const relativeWorkspace = join(tempRoot, 'rel_workspace');
-      const sourceDir = join(tempRoot, 'astrbot_source');
-      const outsideEscapeDir = join(tempRoot, 'outside_target');
+      const installRoot = join(tempRoot, 'Program Files Like', 'AstrBot');
+      const siblingRoot = join(tempRoot, 'Program Files Like', 'AstrBot2');
+      const outsideRoot = join(tempRoot, 'Outside');
 
-      await mkdir(realEntryDir, { recursive: true });
-      await mkdir(stagingBackend, { recursive: true });
-      await mkdir(externalCwd, { recursive: true });
-      await mkdir(relativeWorkspace, { recursive: true });
-      await mkdir(join(sourceDir, 'astrbot'), { recursive: true });
-      await mkdir(outsideEscapeDir, { recursive: true });
+      const dirs = [
+        join(installRoot, 'backend', 'python'),
+        join(installRoot, '_up_', 'resources', 'backend', 'python'),
+        join(installRoot, 'backend', 'nested'),
+        join(installRoot, 'plugins', 'helper'),
+        join(siblingRoot, 'backend', 'python'),
+        join(outsideRoot, 'python'),
+      ];
+      await Promise.all(dirs.map((d) => mkdir(d, { recursive: true })));
 
-      const canonicalManifestTarget = join(realEntryDir, 'start_backend.py');
-      await writeFile(canonicalManifestTarget, 'print("backend")\n', 'utf8');
-      await writeFile(join(sourceDir, 'main.py'), 'print("source")\n', 'utf8');
-      await writeFile(join(outsideEscapeDir, 'escape.py'), 'print("outside")\n', 'utf8');
+      const pyExe = join(installRoot, 'backend', 'python', 'python.exe');
+      const py3Exe = join(installRoot, 'backend', 'python', 'python3.exe');
+      const pywExe = join(installRoot, 'backend', 'python', 'pythonw.exe');
+      const stagingPyExe = join(installRoot, '_up_', 'resources', 'backend', 'python', 'python.exe');
+      const desktopExe = join(installRoot, 'astrbot-desktop-tauri.exe');
+      const desktopAltExe = join(installRoot, 'astrbot.exe');
+      const outsidePyExe = join(outsideRoot, 'python', 'python.exe');
+      const outsideDesktopExe = join(outsideRoot, 'astrbot.exe');
+      const siblingPyExe = join(siblingRoot, 'backend', 'python', 'python.exe');
+      const directScript = join(installRoot, 'backend', 'launch_backend.py');
+      const fakeScript = join(installRoot, 'backend', 'launch_backend_fake.py');
+      const stagingScript = join(installRoot, '_up_', 'resources', 'backend', 'launch_backend.py');
+      const nestedScript = join(installRoot, 'backend', 'nested', 'launch_backend.py');
+      const pluginSameName = join(installRoot, 'plugins', 'helper', 'launch_backend.py');
+      const pluginMain = join(installRoot, 'plugins', 'helper', 'main.py');
+      const siblingScript = join(siblingRoot, 'backend', 'launch_backend.py');
+      const outsideScript = join(outsideRoot, 'launch_backend.py');
 
-      // Create an in-backend junction (works without elevated privileges on Windows)
-      // plus an escaping junction pointing outside the backend directory.
-      const linkedEntryDir = join(directBackend, 'linked_entry');
-      await symlink(realEntryDir, linkedEntryDir, 'junction');
-      const escapedLinkDir = join(stagingBackend, 'escaped_link');
-      await symlink(outsideEscapeDir, escapedLinkDir, 'junction');
-
-      await writeFile(
-        join(directBackend, 'runtime-manifest.json'),
-        JSON.stringify({ entrypoint: 'linked_entry/start_backend.py' }),
-        'utf8'
+      await Promise.all(
+        [
+          pyExe, py3Exe, pywExe, stagingPyExe, desktopExe, desktopAltExe,
+          outsidePyExe, outsideDesktopExe, siblingPyExe,
+          directScript, fakeScript, stagingScript, nestedScript,
+          pluginSameName, pluginMain, siblingScript, outsideScript,
+        ].map((f) => writeFile(f, '', 'utf8'))
       );
-      await writeFile(
-        join(stagingBackend, 'runtime-manifest.json'),
-        JSON.stringify({ entrypoint: 'escaped_link/escape.py' }),
-        'utf8'
-      );
 
+      const cases = [
+        ['python.exe', pyExe, `"${pyExe}" "${directScript}" --webui-dir "${join(installRoot, 'webui')}"`, true, 'standard packaged backend'],
+        ['python3.exe', py3Exe, `"${py3Exe}" "${directScript}"`, true, 'python3.exe packaged backend'],
+        ['pythonw.exe', pywExe, `"${pywExe}" "${directScript}"`, true, 'pythonw.exe packaged backend'],
+        ['python.exe', `\\\\?\\${pyExe}`, `"\\\\?\\${pyExe}" "\\\\?\\${directScript}"`, true, 'extended-length path prefix'],
+        ['python.exe', stagingPyExe, `"\\\\?\\${stagingPyExe}" -X utf8 -u -v -vv "\\\\?\\${stagingScript}"`, true, 'updater staging with -v/-vv'],
+        ['python.exe', pyExe, `"${pyExe}" -V "${directScript}"`, false, 'uppercase -V rejected'],
+        ['python.exe', pyExe, `"${pyExe}" -VV "${directScript}"`, false, 'uppercase -VV rejected'],
+        ['python.exe', pyExe, `"${pyExe}" -h "${directScript}"`, false, '-h help rejected'],
+        ['astrbot-desktop-tauri.exe', desktopExe, `"${desktopExe}"`, true, 'desktop shell binary'],
+        ['python.exe', '', `"${pyExe}" "${directScript}"`, false, 'missing ExecutablePath rejected'],
+        ['astrbot.exe', '', `"${desktopAltExe}"`, false, 'missing desktop ExecutablePath rejected'],
+        ['python.exe', outsidePyExe, `"${pyExe}" "${directScript}"`, false, 'external exe with in-root cmd'],
+        ['astrbot.exe', outsideDesktopExe, `"${desktopAltExe}"`, false, 'external desktop with in-root argv0'],
+        ['python.exe', pyExe, `"${pyExe}" "${pluginSameName}"`, false, 'same-named plugin script'],
+        ['python.exe', pyExe, `"${pyExe}" "${nestedScript}"`, false, 'nested same-named backend script'],
+        ['python.exe', pyExe, `"${pyExe}" -X utf8 "${pluginMain}" --host 127.0.0.1`, false, 'plugin helper ignored even with inherited env'],
+        ['python.exe', pyExe, `"${pyExe}" -m pytest -q tests/test_launch_backend.py`, false, 'pytest -m invocation'],
+        ['python.exe', pyExe, `"${pyExe}" -c "open('${directScript.replace(/\\/g, '\\\\')}')"`, false, 'inline -c referencing launch_backend.py'],
+        ['python.exe', pyExe, `"${pyExe}" "${outsideScript}"`, false, 'outside launch_backend.py'],
+        ['python.exe', pyExe, `"${pyExe}" "${fakeScript}"`, false, 'similar filename inside install root'],
+        ['python.exe', siblingPyExe, `"${siblingPyExe}" "${siblingScript}"`, false, 'sibling prefix dir'],
+        ['python.exe', pyExe, `"${pyExe}" launch_backend.py`, false, 'relative script path rejected'],
+        ['python.exe', pyExe, `"${pyExe}"`, false, 'bare python without script'],
+      ].map(([name, exe, cmd, expect, label]) => ({ name, exe, cmd, expect, label }));
+
+      const payload = { root: installRoot, untrustedEnvCmd: `"${pyExe}" "${pluginMain}"`, untrustedEnvCwd: join(installRoot, 'plugins', 'helper'), cases };
       const escapedScript = scriptFilePath.replace(/'/g, "''");
-      const escapedInstallRoot = installRoot.replace(/'/g, "''");
-      const escapedTempRoot = tempRoot.replace(/'/g, "''");
-      const escapedExternalCwd = externalCwd.replace(/'/g, "''");
-      const escapedSourceDir = sourceDir.replace(/'/g, "''");
-
       const psCommand = `
         . '${escapedScript}'
-        $root = ConvertTo-NormalizedPath -PathValue '${escapedInstallRoot}'
-        $rootSep = Get-PathPrefixWithSeparator -NormalizedPath $root
-        $tempBase = '${escapedTempRoot}'
-        $extCwd = '${escapedExternalCwd}'
-        $srcDir = '${escapedSourceDir}'
-        $pyExe = Join-Path $root 'backend\\python\\python.exe'
-        $canonicalManifestScript = Resolve-CanonicalPathOrFallback -PathValue (Join-Path $root 'backend\\real_entry\\start_backend.py')
-        $escapedTargetScript = Resolve-CanonicalPathOrFallback -PathValue (Join-Path $tempBase 'outside_target\\escape.py')
-        $envCmdScript = Join-Path $root 'backend\\env_backend.py'
-
-        $origCmd = $env:ASTRBOT_BACKEND_CMD
-        $origCwd = $env:ASTRBOT_BACKEND_CWD
-        $origSource = $env:ASTRBOT_SOURCE_DIR
+        $p = [Console]::In.ReadToEnd() | ConvertFrom-Json
+        $orig = @($env:ASTRBOT_BACKEND_CMD, $env:ASTRBOT_BACKEND_CWD, $env:ASTRBOT_SOURCE_DIR)
         try {
-          # 1. Symlinked/junctioned manifest entrypoint canonicalization & escape rejection.
-          $env:ASTRBOT_BACKEND_CMD = ''
-          $env:ASTRBOT_BACKEND_CWD = ''
-          $env:ASTRBOT_SOURCE_DIR = ''
-          $allowedManifest = @(Get-AllowedBackendScriptPaths -installRoot $root)
-          if ($allowedManifest -notcontains $canonicalManifestScript) {
-            throw "canonical manifest target missing from allowlist: $($allowedManifest -join ', ')"
+          $env:ASTRBOT_BACKEND_CMD = $p.untrustedEnvCmd
+          $env:ASTRBOT_BACKEND_CWD = $p.untrustedEnvCwd
+          $env:ASTRBOT_SOURCE_DIR = $p.untrustedEnvCwd
+          $root = Resolve-CanonicalPath -PathValue $p.root
+          $rootSep = Get-PathPrefixWithSeparator -NormalizedPath $root
+          $allowed = @(Get-AllowedBackendScriptPaths -installRoot $root)
+          $failures = @()
+          foreach ($c in $p.cases) {
+            $actual = Test-IsTargetBackendProcess -ProcessName $c.name -ExecutablePath $c.exe -CommandLine $c.cmd -installRoot $root -installRootWithSep $rootSep -AllowedScriptPaths $allowed
+            if ($actual -ne [bool]$c.expect) { $failures += "$($c.label): expected=$($c.expect) actual=$actual" }
           }
-          if (-not (Test-IsTargetBackendProcess -ProcessName 'python.exe' -ExecutablePath $pyExe -CommandLine ('"' + $pyExe + '" "' + $canonicalManifestScript + '"') -installRoot $root -installRootWithSep $rootSep -AllowedScriptPaths $allowedManifest)) {
-            throw 'canonicalized manifest symlink entrypoint should match'
-          }
-          if (Test-IsTargetBackendProcess -ProcessName 'python.exe' -ExecutablePath $pyExe -CommandLine ('"' + $pyExe + '" "' + $escapedTargetScript + '"') -installRoot $root -installRootWithSep $rootSep -AllowedScriptPaths $allowedManifest) {
-            throw 'manifest symlink escaping backend directory must be rejected'
-          }
-
-          # 2. Default ASTRBOT_BACKEND_CMD env reading (calling Get-AllowedBackendScriptPaths without -BackendCmd).
-          $backendCmd = '"' + $pyExe + '" -u "' + $envCmdScript + '" --port 6185'
-          $env:ASTRBOT_BACKEND_CMD = $backendCmd
-          $env:ASTRBOT_BACKEND_CWD = ''
-          $allowedEnv = @(Get-AllowedBackendScriptPaths -installRoot $root)
-          if (-not (Test-IsTargetBackendProcess -ProcessName 'python.exe' -ExecutablePath $pyExe -CommandLine $backendCmd -installRoot $root -installRootWithSep $rootSep -AllowedScriptPaths $allowedEnv)) {
-            throw 'ASTRBOT_BACKEND_CMD default env reading should match'
-          }
-
-          # 3. Relative script path with external ASTRBOT_BACKEND_CWD outside install root.
-          $env:ASTRBOT_BACKEND_CMD = '"' + $pyExe + '" relative_entry.py --port 6185'
-          $env:ASTRBOT_BACKEND_CWD = $extCwd
-          $allowedRelExt = @(Get-AllowedBackendScriptPaths -installRoot $root)
-          $expectedExtScript = Resolve-CanonicalPathOrFallback -PathValue (Join-Path $extCwd 'relative_entry.py')
-          if ($allowedRelExt -notcontains $expectedExtScript) {
-            throw "external cwd relative script missing: $($allowedRelExt -join ', ')"
-          }
-          if (-not (Test-IsTargetBackendProcess -ProcessName 'python.exe' -ExecutablePath $pyExe -CommandLine ('"' + $pyExe + '" relative_entry.py --port 6185') -installRoot $root -installRootWithSep $rootSep -AllowedScriptPaths $allowedRelExt)) {
-            throw 'process launched with relative script under external ASTRBOT_BACKEND_CWD should match'
-          }
-
-          # 4. Wrapper command (uv run) with relative ASTRBOT_BACKEND_CWD.
-          Push-Location $tempBase
-          try {
-            $env:ASTRBOT_BACKEND_CMD = 'uv run --no-sync python custom_uv.py --port 6185'
-            $env:ASTRBOT_BACKEND_CWD = 'rel_workspace'
-            $allowedUv = @(Get-AllowedBackendScriptPaths -installRoot $root)
-            $expectedUvScript = Resolve-CanonicalPathOrFallback -PathValue (Join-Path (Join-Path $tempBase 'rel_workspace') 'custom_uv.py')
-            if ($allowedUv -notcontains $expectedUvScript) {
-              throw "uv wrapper relative cwd script missing: $($allowedUv -join ', ')"
-            }
-            if (-not (Test-IsTargetBackendProcess -ProcessName 'python3.exe' -ExecutablePath (Join-Path $root 'backend\\python\\python3.exe') -CommandLine ('"' + (Join-Path $root 'backend\\python\\python3.exe') + '" custom_uv.py --port 6185') -installRoot $root -installRootWithSep $rootSep -AllowedScriptPaths $allowedUv)) {
-              throw 'python3.exe launched via uv wrapper with relative ASTRBOT_BACKEND_CWD should match'
-            }
-          } finally {
-            Pop-Location
-          }
-
-          # 5. Wrapper command (uv run --directory / cmd /c) and ASTRBOT_SOURCE_DIR fallback when ASTRBOT_BACKEND_CWD is unset.
-          $env:ASTRBOT_BACKEND_CMD = 'uv run --directory "' + $extCwd + '" wrapped_direct.py'
-          $env:ASTRBOT_BACKEND_CWD = ''
-          $env:ASTRBOT_SOURCE_DIR = ''
-          $allowedUvDir = @(Get-AllowedBackendScriptPaths -installRoot $root)
-          if (-not (Test-IsTargetBackendProcess -ProcessName 'python.exe' -ExecutablePath $pyExe -CommandLine ('"' + $pyExe + '" wrapped_direct.py') -installRoot $root -installRootWithSep $rootSep -AllowedScriptPaths $allowedUvDir)) {
-            throw 'uv run --directory wrapper should match relative process script'
-          }
-
-          $env:ASTRBOT_BACKEND_CMD = 'cmd.exe /d /c "python main.py"'
-          $env:ASTRBOT_BACKEND_CWD = ''
-          $env:ASTRBOT_SOURCE_DIR = $srcDir
-          $allowedSource = @(Get-AllowedBackendScriptPaths -installRoot $root)
-          $expectedSourceMain = Resolve-CanonicalPathOrFallback -PathValue (Join-Path $srcDir 'main.py')
-          if ($allowedSource -notcontains $expectedSourceMain) {
-            throw "cmd wrapper with ASTRBOT_SOURCE_DIR fallback missing: $($allowedSource -join ', ')"
-          }
-          if (-not (Test-IsTargetBackendProcess -ProcessName 'python.exe' -ExecutablePath $pyExe -CommandLine ('"' + $pyExe + '" main.py') -installRoot $root -installRootWithSep $rootSep -AllowedScriptPaths $allowedSource)) {
-            throw 'cmd /c wrapper with ASTRBOT_SOURCE_DIR should match relative process script'
-          }
-
-          # 5b. POSIX shlex ASTRBOT_BACKEND_CMD with single-quoted paths containing spaces (matching Rust shlex::split).
-          $spacedExe = Join-Path $root 'backend\\python\\python.exe'
-          $spacedDir = Join-Path $tempBase 'Bot Files'
-          New-Item -ItemType Directory -Force -Path $spacedDir | Out-Null
-          $spacedScript = Join-Path $spacedDir 'main.py'
-          Set-Content -LiteralPath $spacedScript -Value 'print("spaced")' -Encoding UTF8
-          $spacedExeForward = $spacedExe.Replace('\\', '/')
-          $spacedScriptForward = $spacedScript.Replace('\\', '/')
-          $env:ASTRBOT_BACKEND_CMD = "'" + $spacedExeForward + "' '" + $spacedScriptForward + "'"
-          $env:ASTRBOT_BACKEND_CWD = ''
-          $env:ASTRBOT_SOURCE_DIR = ''
-          $shlexTokens = @(Split-ShlexArguments -CommandLine $env:ASTRBOT_BACKEND_CMD)
-          if ($shlexTokens.Count -ne 2 -or $shlexTokens[0] -ne $spacedExeForward -or $shlexTokens[1] -ne $spacedScriptForward) {
-            throw "Split-ShlexArguments failed on single-quoted paths with spaces: count=$($shlexTokens.Count) tokens=$($shlexTokens -join ' | ')"
-          }
-          $allowedSingleQuoted = @(Get-AllowedBackendScriptPaths -installRoot $root)
-          $expectedSpacedScript = Resolve-CanonicalPathOrFallback -PathValue $spacedScript
-          if ($allowedSingleQuoted -notcontains $expectedSpacedScript) {
-            throw "single-quoted ASTRBOT_BACKEND_CMD script missing from allowlist: $($allowedSingleQuoted -join ', ')"
-          }
-          if (-not (Test-IsTargetBackendProcess -ProcessName 'python.exe' -ExecutablePath $spacedExe -CommandLine ('"' + $spacedExe + '" "' + $spacedScript + '"') -installRoot $root -installRootWithSep $rootSep -AllowedScriptPaths $allowedSingleQuoted)) {
-            throw 'process launched via single-quoted POSIX shlex ASTRBOT_BACKEND_CMD should match'
-          }
-          $unclosedTokens = @(Split-ShlexArguments -CommandLine "'C:/Program Files/unclosed")
-          if ($unclosedTokens.Count -ne 0) {
-            throw "unclosed single quote must return empty token list, got $($unclosedTokens.Count)"
-          }
-
-          # 6. Strict exact-tick process identity verification (rejects fast 1ms / 1us PID reuse).
-          $created = [datetime]'2026-12-07T10:00:00.123456Z'
-          $sameProc = [pscustomobject]@{
-            ProcessId = 4321
-            Name = 'python.exe'
-            CreationDate = $created
-            ExecutablePath = $pyExe
-            CommandLine = $backendCmd
-          }
-          if (-not (Test-ProcessIdentityMatches -ExpectedProcessId 4321 -ExpectedName 'python.exe' -ExpectedCreationDate $created -ExpectedExecutablePath $pyExe -ExpectedCommandLine $backendCmd -CurrentProcess $sameProc)) {
-            throw 'matching process identity should succeed'
-          }
-          $fastReusedProc = [pscustomobject]@{
-            ProcessId = 4321
-            Name = 'python.exe'
-            CreationDate = $created.AddMilliseconds(1)
-            ExecutablePath = $pyExe
-            CommandLine = $backendCmd
-          }
-          if (Test-ProcessIdentityMatches -ExpectedProcessId 4321 -ExpectedName 'python.exe' -ExpectedCreationDate $created -ExpectedExecutablePath $pyExe -ExpectedCommandLine $backendCmd -CurrentProcess $fastReusedProc) {
-            throw 'fast 1ms PID reuse must be rejected'
-          }
-          $microReusedProc = [pscustomobject]@{
-            ProcessId = 4321
-            Name = 'python.exe'
-            CreationDate = $created.AddTicks(10)
-            ExecutablePath = $pyExe
-            CommandLine = $backendCmd
-          }
-          if (Test-ProcessIdentityMatches -ExpectedProcessId 4321 -ExpectedName 'python.exe' -ExpectedCreationDate $created -ExpectedExecutablePath $pyExe -ExpectedCommandLine $backendCmd -CurrentProcess $microReusedProc) {
-            throw '1us PID reuse must be rejected'
-          }
-          $differentExe = [pscustomobject]@{
-            ProcessId = 4321
-            Name = 'python.exe'
-            CreationDate = $created
-            ExecutablePath = 'C:\\Python312\\python.exe'
-            CommandLine = $backendCmd
-          }
-          if (Test-ProcessIdentityMatches -ExpectedProcessId 4321 -ExpectedName 'python.exe' -ExpectedCreationDate $created -ExpectedExecutablePath $pyExe -ExpectedCommandLine $backendCmd -CurrentProcess $differentExe) {
-            throw 'different ExecutablePath must be rejected'
-          }
-          Write-Output 'PASS:EXTENDED'
+          if ($failures.Count -gt 0) { Write-Error ($failures -join '; '); exit 1 }
+          Write-Output "PASS:$($p.cases.Count)"
         } finally {
-          $env:ASTRBOT_BACKEND_CMD = $origCmd
-          $env:ASTRBOT_BACKEND_CWD = $origCwd
-          $env:ASTRBOT_SOURCE_DIR = $origSource
+          $env:ASTRBOT_BACKEND_CMD, $env:ASTRBOT_BACKEND_CWD, $env:ASTRBOT_SOURCE_DIR = $orig
         }
       `;
-      const output = execFileSync(
-        'powershell.exe',
-        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psCommand],
-        { encoding: 'utf8' }
-      );
-      assert.match(output, /PASS:EXTENDED/);
+      const output = execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psCommand], {
+        encoding: 'utf8',
+        input: JSON.stringify(payload),
+      });
+      assert.match(output, new RegExp(`PASS:${cases.length}`));
     } finally {
       await rm(tempRoot, { recursive: true, force: true });
     }
   });
 
-  test('Stop-VerifiedTargetProcess waits for target process exit before returning success', async () => {
-    const tempRoot = await mkdtemp(join(tmpdir(), 'astrbot-cleanup-kill-test-'));
-    let child = null;
+  test('windows cleanup script fails closed on escaping junctions, broken junctions, and 1-tick FILETIME mismatch', async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), 'astrbot-cleanup-canonical-test-'));
     try {
-      const dummyExe = join(tempRoot, 'astrbot.exe');
-      await copyFile(process.execPath, dummyExe);
-      child = spawn(dummyExe, ['-e', 'setInterval(() => {}, 10000);'], {
-        stdio: 'ignore',
-        windowsHide: true,
+      const installRoot = join(tempRoot, 'install');
+      const directBackend = join(installRoot, 'backend');
+      const directPyDir = join(directBackend, 'python');
+      const realEntryDir = join(directBackend, 'real_entry');
+      const stagingBackend = join(installRoot, '_up_', 'resources', 'backend');
+      const outsideDir = join(tempRoot, 'outside_target');
+      const brokenTargetDir = join(tempRoot, 'soon_deleted_target');
+      const junctionedInstallRoot = join(tempRoot, 'install_with_escaped_backend');
+      const outsideBackendDir = join(tempRoot, 'outside_backend');
+      const outsidePyDir = join(tempRoot, 'outside_python');
+
+      await Promise.all(
+        [directPyDir, realEntryDir, stagingBackend, outsideDir, brokenTargetDir, junctionedInstallRoot, outsideBackendDir, outsidePyDir]
+          .map((d) => mkdir(d, { recursive: true }))
+      );
+
+      const pyExe = join(directPyDir, 'python.exe');
+      const outsidePyExe = join(outsidePyDir, 'python.exe');
+      const canonicalManifestTarget = join(realEntryDir, 'start_backend.py');
+      const outsideEscapeScript = join(outsideDir, 'escape.py');
+      const outsideBackendScript = join(outsideBackendDir, 'launch_backend.py');
+
+      await Promise.all([
+        writeFile(pyExe, '', 'utf8'),
+        writeFile(outsidePyExe, '', 'utf8'),
+        writeFile(canonicalManifestTarget, 'print("backend")\n', 'utf8'),
+        writeFile(outsideEscapeScript, 'print("outside")\n', 'utf8'),
+        writeFile(outsideBackendScript, 'print("outside-backend")\n', 'utf8'),
+        writeFile(join(brokenTargetDir, 'broken.py'), 'print("broken")\n', 'utf8'),
+      ]);
+
+      await symlink(realEntryDir, join(directBackend, 'linked_entry'), 'junction');
+      await symlink(outsideDir, join(stagingBackend, 'escaped_link'), 'junction');
+      await writeFile(join(directBackend, 'runtime-manifest.json'), JSON.stringify({ entrypoint: 'linked_entry/start_backend.py' }), 'utf8');
+      await writeFile(join(stagingBackend, 'runtime-manifest.json'), JSON.stringify({ entrypoint: 'escaped_link/escape.py' }), 'utf8');
+
+      const brokenLinkDir = join(directBackend, 'broken_link');
+      await symlink(brokenTargetDir, brokenLinkDir, 'junction');
+      await rm(brokenTargetDir, { recursive: true, force: true });
+
+      await symlink(outsideBackendDir, join(junctionedInstallRoot, 'backend'), 'junction');
+      const linkedOutsidePyDir = join(installRoot, 'linked_outside_py');
+      await symlink(outsidePyDir, linkedOutsidePyDir, 'junction');
+
+      const payload = {
+        installRoot,
+        junctionedInstallRoot,
+        pyExe,
+        linkedOutsidePyExe: join(linkedOutsidePyDir, 'python.exe'),
+        outsidePyExe,
+        canonicalManifestTarget,
+        linkedManifestScript: join(directBackend, 'linked_entry', 'start_backend.py'),
+        outsideEscapeScript,
+        escapedStagingScript: join(stagingBackend, 'escaped_link', 'escape.py'),
+        brokenLinkScript: join(brokenLinkDir, 'broken.py'),
+        junctionedBackendScript: join(junctionedInstallRoot, 'backend', 'launch_backend.py'),
+      };
+      const escapedScript = scriptFilePath.replace(/'/g, "''");
+      const psCommand = `
+        . '${escapedScript}'
+        $p = [Console]::In.ReadToEnd() | ConvertFrom-Json
+        $root = Resolve-CanonicalPath -PathValue $p.installRoot
+        $rootSep = Get-PathPrefixWithSeparator -NormalizedPath $root
+        $allowed = @(Get-AllowedBackendScriptPaths -installRoot $root)
+        $canonTarget = Resolve-CanonicalPath -PathValue $p.canonicalManifestTarget
+        $canonEscape = Resolve-CanonicalPath -PathValue $p.outsideEscapeScript
+
+        if ($allowed -notcontains $canonTarget) { throw 'in-backend junction target missing from allowlist' }
+        if ($allowed -contains $canonEscape) { throw 'escaping junction target entered allowlist' }
+        if (-not (Test-IsTargetBackendProcess -ProcessName 'python.exe' -ExecutablePath $p.pyExe -CommandLine ('"' + $p.pyExe + '" "' + $p.linkedManifestScript + '"') -installRoot $root -installRootWithSep $rootSep -AllowedScriptPaths $allowed)) { throw 'in-backend junction entrypoint should match' }
+        if (Test-IsTargetBackendProcess -ProcessName 'python.exe' -ExecutablePath $p.pyExe -CommandLine ('"' + $p.pyExe + '" "' + $p.escapedStagingScript + '"') -installRoot $root -installRootWithSep $rootSep -AllowedScriptPaths $allowed) { throw 'escaping junction entrypoint must be rejected' }
+        if (Test-IsTargetBackendProcess -ProcessName 'python.exe' -ExecutablePath $p.pyExe -CommandLine ('"' + $p.pyExe + '" "' + $p.brokenLinkScript + '"') -installRoot $root -installRootWithSep $rootSep -AllowedScriptPaths $allowed) { throw 'broken junction must fail closed' }
+        if (Test-IsTargetBackendProcess -ProcessName 'python.exe' -ExecutablePath $p.linkedOutsidePyExe -CommandLine ('"' + $p.linkedOutsidePyExe + '" "' + $canonTarget + '"') -installRoot $root -installRootWithSep $rootSep -AllowedScriptPaths $allowed) { throw 'outside-junctioned exe must be rejected' }
+
+        $jRoot = Resolve-CanonicalPath -PathValue $p.junctionedInstallRoot
+        $jAllowed = @(Get-AllowedBackendScriptPaths -installRoot $jRoot)
+        if ($jAllowed.Count -ne 0) { throw "escaping backend dir junction must yield empty allowlist: $($jAllowed -join ', ')" }
+
+        $ft = [Int64]134000000000000000
+        $cmd = '"' + $p.pyExe + '" "' + $canonTarget + '"'
+        $same = [pscustomobject]@{ ProcessId = 4321; Name = 'python.exe'; CreationFileTime = $ft; ExecutablePath = $p.pyExe; CommandLine = $cmd }
+        $oneTick = [pscustomobject]@{ ProcessId = 4321; Name = 'python.exe'; CreationFileTime = ($ft + 1); ExecutablePath = $p.pyExe; CommandLine = $cmd }
+        $noExe = [pscustomobject]@{ ProcessId = 4321; Name = 'python.exe'; CreationFileTime = $ft; ExecutablePath = ''; CommandLine = $cmd }
+        $diffExe = [pscustomobject]@{ ProcessId = 4321; Name = 'python.exe'; CreationFileTime = $ft; ExecutablePath = $p.outsidePyExe; CommandLine = $cmd }
+        if (-not (Test-ProcessIdentityMatches -ExpectedProcessId 4321 -ExpectedName 'python.exe' -ExpectedCreationFileTime $ft -ExpectedExecutablePath $p.pyExe -ExpectedCommandLine $cmd -CurrentProcess $same)) { throw 'exact identity should match' }
+        if (Test-ProcessIdentityMatches -ExpectedProcessId 4321 -ExpectedName 'python.exe' -ExpectedCreationFileTime $ft -ExpectedExecutablePath $p.pyExe -ExpectedCommandLine $cmd -CurrentProcess $oneTick) { throw '1-tick FILETIME mismatch must be rejected' }
+        if (Test-ProcessIdentityMatches -ExpectedProcessId 4321 -ExpectedName 'python.exe' -ExpectedCreationFileTime $ft -ExpectedExecutablePath '' -ExpectedCommandLine $cmd -CurrentProcess $noExe) { throw 'missing ExecutablePath must be rejected' }
+        if (Test-ProcessIdentityMatches -ExpectedProcessId 4321 -ExpectedName 'python.exe' -ExpectedCreationFileTime $ft -ExpectedExecutablePath $p.pyExe -ExpectedCommandLine $cmd -CurrentProcess $diffExe) { throw 'different ExecutablePath must be rejected' }
+        Write-Output 'PASS:CANONICAL'
+      `;
+      const output = execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psCommand], {
+        encoding: 'utf8',
+        input: JSON.stringify(payload),
       });
-      assert.ok(child.pid, 'expected spawned test process to have a PID');
+      assert.match(output, /PASS:CANONICAL/);
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('Stop-VerifiedTargetProcess enforces exact FILETIME, genuinely waits on pinned handle, and cleanup exits nonzero on failure', async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), 'astrbot-cleanup-kill-test-'));
+    const children = [];
+    const spawnChild = (exePath, args) => {
+      const child = spawn(exePath, args, { stdio: 'ignore', windowsHide: true });
+      assert.ok(child.pid, `expected spawned test process (${exePath}) to have a PID`);
+      children.push(child);
+      return child;
+    };
+
+    try {
+      const desktopExe = join(tempRoot, 'astrbot.exe');
+      const backendPyDir = join(tempRoot, 'backend', 'python');
+      const pluginDir = join(tempRoot, 'plugins');
+      await Promise.all([mkdir(backendPyDir, { recursive: true }), mkdir(pluginDir, { recursive: true })]);
+
+      const fakePyExe = join(backendPyDir, 'python.exe');
+      const backendScript = join(tempRoot, 'backend', 'launch_backend.py');
+      const pluginScript = join(pluginDir, 'helper.py');
+      await Promise.all([
+        copyFile(process.execPath, desktopExe),
+        copyFile(process.execPath, fakePyExe),
+        writeFile(backendScript, 'setInterval(() => {}, 10000);\n', 'utf8'),
+        writeFile(pluginScript, 'setInterval(() => {}, 10000);\n', 'utf8'),
+      ]);
+
+      const waitChild = spawnChild(desktopExe, ['-e', 'setInterval(() => {}, 10000);']);
+      const killChild = spawnChild(desktopExe, ['-e', 'setInterval(() => {}, 10000);']);
+
+      const triggerFile = join(tempRoot, 'trigger-delayed-exit.flag');
+      let delayedKillTimer = null;
+      const pollTrigger = setInterval(async () => {
+        try {
+          await readFile(triggerFile);
+          clearInterval(pollTrigger);
+          delayedKillTimer = setTimeout(() => {
+            try { waitChild.kill('SIGKILL'); } catch {}
+          }, 180);
+        } catch {}
+      }, 25);
 
       const escapedScript = scriptFilePath.replace(/'/g, "''");
       const escapedRoot = tempRoot.replace(/'/g, "''");
-      const psCommand = `
-        . '${escapedScript}'
-        $root = ConvertTo-NormalizedPath -PathValue '${escapedRoot}'
-        $rootSep = Get-PathPrefixWithSeparator -NormalizedPath $root
-        $targetPid = ${child.pid}
-        $cim = Get-CimInstance Win32_Process -Filter "ProcessId = $targetPid" | Select-Object -First 1
-        if ($null -eq $cim) {
-          throw 'spawned test process not found via CIM'
-        }
-        $stopped = Stop-VerifiedTargetProcess \`
-          -ProcessId $cim.ProcessId \`
-          -ProcessName $cim.Name \`
-          -CreationDate $cim.CreationDate \`
-          -ExecutablePath $cim.ExecutablePath \`
-          -CommandLine $cim.CommandLine \`
-          -installRoot $root \`
-          -installRootWithSep $rootSep \`
-          -AllowedScriptPaths @() \`
-          -ExitWaitTimeoutMs 5000
-        if (-not ($stopped -is [bool]) -or -not $stopped) {
-          throw "Stop-VerifiedTargetProcess should return a single boolean true after process exits, got type=$($stopped.GetType().FullName) value=$stopped"
-        }
-        $stillAlive = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
-        if ($null -ne $stillAlive -and -not $stillAlive.HasExited) {
-          throw 'target process was still alive after Stop-VerifiedTargetProcess returned true'
-        }
-        # Verify failure path also returns a single [bool] $false (not an array polluted by diagnostic output).
-        $missingResult = Stop-VerifiedTargetProcess \`
-          -ProcessId $targetPid \`
-          -ProcessName $cim.Name \`
-          -CreationDate $cim.CreationDate \`
-          -ExecutablePath $cim.ExecutablePath \`
-          -CommandLine $cim.CommandLine \`
-          -installRoot $root \`
-          -installRootWithSep $rootSep \`
-          -AllowedScriptPaths @() \`
-          -ExitWaitTimeoutMs 100
-        if (-not ($missingResult -is [bool]) -or $missingResult) {
-          throw "Stop-VerifiedTargetProcess should return a single boolean false for exited target, got type=$($missingResult.GetType().FullName) value=$missingResult"
-        }
-        Write-Output 'PASS:WAIT_EXIT'
-      `;
-      const output = execFileSync(
+      const escapedTrigger = triggerFile.replace(/'/g, "''");
+
+      try {
+        const psCommand = `
+          . '${escapedScript}'
+          $root = Resolve-CanonicalPath -PathValue '${escapedRoot}'
+          $rootSep = Get-PathPrefixWithSeparator -NormalizedPath $root
+          $waitPid = ${waitChild.pid}; $killPid = ${killChild.pid}
+          $waitCim = Get-CimInstance Win32_Process -Filter "ProcessId = $waitPid" | Select-Object -First 1
+          $waitFt = Get-ProcessCreationFileTime -ProcessId $waitPid
+          if ($null -eq $waitCim -or $null -eq $waitFt) { throw 'failed to inspect waitChild' }
+
+          # A. 1-tick FILETIME mismatch must refuse to kill and return single [bool] $false.
+          $rWrong = Stop-VerifiedTargetProcess -ProcessId $waitCim.ProcessId -ProcessName $waitCim.Name -ExpectedCreationFileTime ($waitFt + 1) -ExecutablePath $waitCim.ExecutablePath -CommandLine $waitCim.CommandLine -installRoot $root -installRootWithSep $rootSep -AllowedScriptPaths @() -ExitWaitTimeoutMs 500
+          if (-not ($rWrong -is [bool]) -or $rWrong) { throw '1-tick FILETIME mismatch must return single boolean false' }
+
+          # B. Genuine exit-wait timeout: stub terminate as no-op and verify WaitForSingleObject blocks >= 120ms and returns $false.
+          $origTerm = ${'${function:Invoke-TerminatePinnedProcess}'}
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          try {
+            function Invoke-TerminatePinnedProcess { param([IntPtr]$Handle) return $true }
+            $rTimeout = Stop-VerifiedTargetProcess -ProcessId $waitCim.ProcessId -ProcessName $waitCim.Name -ExpectedCreationFileTime $waitFt -ExecutablePath $waitCim.ExecutablePath -CommandLine $waitCim.CommandLine -installRoot $root -installRootWithSep $rootSep -AllowedScriptPaths @() -ExitWaitTimeoutMs 180
+          } finally {
+            $sw.Stop()
+            Set-Item -Path function:Invoke-TerminatePinnedProcess -Value $origTerm
+          }
+          if (-not ($rTimeout -is [bool]) -or $rTimeout) { throw 'exit wait timeout must return single boolean false' }
+          if ($sw.ElapsedMilliseconds -lt 120) { throw "exit wait returned too quickly ($($sw.ElapsedMilliseconds)ms)" }
+
+          # C. Nonzero cleanup exit code when stopping a matched process fails.
+          $exitCodeOnFail = 0
+          try {
+            function Invoke-TerminatePinnedProcess { param([IntPtr]$Handle) return $false }
+            Invoke-BackendCleanup -InstallDir $root -ExitCodeOut ([ref]$exitCodeOnFail) | Out-Null
+          } finally {
+            Set-Item -Path function:Invoke-TerminatePinnedProcess -Value $origTerm
+          }
+          if ($exitCodeOnFail -ne 1) { throw "Invoke-BackendCleanup must return exit code 1 on stop failure, got $exitCodeOnFail" }
+
+          # D. Genuine delayed-exit wait: blocks until external kill after ~180ms, then returns $true.
+          $obs = [AstrBotCleanupNative]::OpenQueryProcess([uint32]$waitPid)
+          try {
+            $sw2 = [System.Diagnostics.Stopwatch]::StartNew()
+            try {
+              function Invoke-TerminatePinnedProcess { param([IntPtr]$Handle) Set-Content -LiteralPath '${escapedTrigger}' -Value 'go' -Encoding ASCII; return $true }
+              $rDelayed = Stop-VerifiedTargetProcess -ProcessId $waitCim.ProcessId -ProcessName $waitCim.Name -ExpectedCreationFileTime $waitFt -ExecutablePath $waitCim.ExecutablePath -CommandLine $waitCim.CommandLine -installRoot $root -installRootWithSep $rootSep -AllowedScriptPaths @() -ExitWaitTimeoutMs 4000
+            } finally {
+              $sw2.Stop()
+              Set-Item -Path function:Invoke-TerminatePinnedProcess -Value $origTerm
+            }
+            if (-not ($rDelayed -is [bool]) -or -not $rDelayed) { throw 'delayed exit wait should return single boolean true' }
+            if ($sw2.ElapsedMilliseconds -lt 120) { throw "returned before delayed exit ($($sw2.ElapsedMilliseconds)ms)" }
+            if ([AstrBotCleanupNative]::GetProcessWaitState($obs.Handle) -ne 0) { throw 'waitChild still running after true return' }
+          } finally {
+            [AstrBotCleanupNative]::ClosePinnedProcess($obs.Handle)
+          }
+
+          # E. Real unstubbed TerminateProcess + WaitForSingleObject on killChild + already-exited check.
+          $killCim = Get-CimInstance Win32_Process -Filter "ProcessId = $killPid" | Select-Object -First 1
+          $killFt = Get-ProcessCreationFileTime -ProcessId $killPid
+          $kObs = [AstrBotCleanupNative]::OpenQueryProcess([uint32]$killPid)
+          try {
+            $stopped = Stop-VerifiedTargetProcess -ProcessId $killCim.ProcessId -ProcessName $killCim.Name -ExpectedCreationFileTime $killFt -ExecutablePath $killCim.ExecutablePath -CommandLine $killCim.CommandLine -installRoot $root -installRootWithSep $rootSep -AllowedScriptPaths @() -ExitWaitTimeoutMs 5000
+            if (-not ($stopped -is [bool]) -or -not $stopped) { throw 'live kill should return single boolean true' }
+            if ([AstrBotCleanupNative]::GetProcessWaitState($kObs.Handle) -ne 0) { throw 'killChild still running after true return' }
+          } finally {
+            [AstrBotCleanupNative]::ClosePinnedProcess($kObs.Handle)
+          }
+          $rGone = Stop-VerifiedTargetProcess -ProcessId $killCim.ProcessId -ProcessName $killCim.Name -ExpectedCreationFileTime $killFt -ExecutablePath $killCim.ExecutablePath -CommandLine $killCim.CommandLine -installRoot $root -installRootWithSep $rootSep -AllowedScriptPaths @() -ExitWaitTimeoutMs 100
+          if (-not ($rGone -is [bool]) -or $rGone) { throw 'already-exited PID must return single boolean false' }
+          Write-Output 'PASS:WAIT_EXIT'
+        `;
+        const { stdout: output } = await execFileAsync(
+          'powershell.exe',
+          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psCommand],
+          { encoding: 'utf8' }
+        );
+        assert.match(output, /PASS:WAIT_EXIT/);
+      } finally {
+        clearInterval(pollTrigger);
+        if (delayedKillTimer) clearTimeout(delayedKillTimer);
+      }
+
+      // End-to-end CLI invocation: stops packaged backend python.exe while leaving plugin python.exe alive.
+      const backendChild = spawnChild(fakePyExe, [backendScript]);
+      const pluginChild = spawnChild(fakePyExe, [pluginScript]);
+      const cliOutput = execFileSync(
         'powershell.exe',
-        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psCommand],
+        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptFilePath, '-InstallDir', tempRoot],
         { encoding: 'utf8' }
       );
-      assert.match(output, /PASS:WAIT_EXIT/);
+      assert.match(cliOutput, /\[astrbot-installer\] install root:/);
+      assert.match(cliOutput, new RegExp(`matched process: pid=${backendChild.pid}\\b`));
+      assert.doesNotMatch(cliOutput, new RegExp(`matched process: pid=${pluginChild.pid}\\b`));
+      assert.throws(() => process.kill(backendChild.pid, 0), 'backend child should have been terminated');
+      assert.doesNotThrow(() => process.kill(pluginChild.pid, 0), 'unrelated plugin python should stay alive');
     } finally {
-      if (child && child.exitCode === null) {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // Process already exited.
-        }
-      }
-      await rm(tempRoot, { recursive: true, force: true });
+      await Promise.all(
+        children.map((child) => {
+          if (!child || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+          return new Promise((resolve) => {
+            child.once('close', resolve);
+            try { child.kill('SIGKILL'); } catch { resolve(); }
+          });
+        })
+      );
+      await rm(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 }
 
-test('nsis installer hook looks for the install-root cleanup script before updater fallback', async () => {
+test('nsis installer hook prefers updater-staged cleanup script before install-root fallback and aborts on failure', async () => {
   const source = await readFile(hookPath, 'utf8');
-  const macroBody = extractNsisMacroBody(source, 'NSIS_RUN_BACKEND_CLEANUP');
-  const bodyText = macroBody.join('\n');
-  const primaryPattern = /StrCpy\s+\$1\s+"\$\{ASTRBOT_BACKEND_CLEANUP_SCRIPT_INSTALL_ROOT\}"/;
-  const fileExistsPattern = /IfFileExists\s+"\$1"\s+\+2\s+0/;
-  const fallbackPattern = /StrCpy\s+\$1\s+"\$\{ASTRBOT_BACKEND_CLEANUP_SCRIPT_UPDATER_FALLBACK\}"/;
-  const primaryIdx = bodyText.search(primaryPattern);
-  const fileExistsIdx = bodyText.search(fileExistsPattern);
-  const fallbackIdx = bodyText.search(fallbackPattern);
+  const bodyText = extractNsisMacroBody(source, 'NSIS_RUN_BACKEND_CLEANUP').join('\n');
+  const stagedIdx = bodyText.search(/StrCpy\s+\$1\s+"\$\{ASTRBOT_BACKEND_CLEANUP_SCRIPT_UPDATER_STAGED\}"/);
+  const fileExistsIdx = bodyText.search(/IfFileExists\s+"\$1"\s+\+2\s+0/);
+  const fallbackIdx = bodyText.search(/StrCpy\s+\$1\s+"\$\{ASTRBOT_BACKEND_CLEANUP_SCRIPT_INSTALL_ROOT\}"/);
 
-  assert.equal(
-    getNsisDefineValue(source, 'ASTRBOT_BACKEND_CLEANUP_SCRIPT_INSTALL_ROOT'),
-    '$INSTDIR\\kill-backend-processes.ps1'
-  );
-  assert.equal(
-    getNsisDefineValue(source, 'ASTRBOT_BACKEND_CLEANUP_SCRIPT_UPDATER_FALLBACK'),
-    '$INSTDIR\\_up_\\resources\\kill-backend-processes.ps1'
-  );
-  assert.ok(primaryIdx !== -1);
-  assert.ok(fileExistsIdx !== -1);
-  assert.ok(fallbackIdx !== -1);
-  assert.ok(primaryIdx < fileExistsIdx && fileExistsIdx < fallbackIdx);
-  assert.ok(/nsExec::ExecToLog/.test(bodyText));
+  assert.equal(getNsisDefineValue(source, 'ASTRBOT_BACKEND_CLEANUP_SCRIPT_UPDATER_STAGED'), '$INSTDIR\\_up_\\resources\\kill-backend-processes.ps1');
+  assert.equal(getNsisDefineValue(source, 'ASTRBOT_BACKEND_CLEANUP_SCRIPT_INSTALL_ROOT'), '$INSTDIR\\kill-backend-processes.ps1');
+  assert.ok(stagedIdx !== -1 && fileExistsIdx !== -1 && fallbackIdx !== -1);
+  assert.ok(stagedIdx < fileExistsIdx && fileExistsIdx < fallbackIdx);
+  assert.match(bodyText, /nsExec::ExecToLog/);
+  assert.match(bodyText, /Pop\s+\$2/);
+  assert.match(bodyText, /\$\{If\}\s+\$2\s+!=\s+"0"/);
+  assert.match(bodyText, /\bAbort\b/);
 });
 
 test('nsis post-install hook removes updater staging without touching user data', async () => {
   const source = await readFile(hookPath, 'utf8');
   const postInstallBody = extractNsisMacroBody(source, 'NSIS_HOOK_POSTINSTALL').join('\n');
-
   assert.match(postInstallBody, /RmDir\s+\/r\s+"\$INSTDIR\\_up_"/);
   assert.doesNotMatch(postInstallBody, /USERPROFILE|\\\.astrbot/);
 });

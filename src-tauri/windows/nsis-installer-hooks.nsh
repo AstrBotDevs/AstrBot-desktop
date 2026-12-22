@@ -1,20 +1,26 @@
+!define ASTRBOT_BACKEND_CLEANUP_SCRIPT_UPDATER_STAGED "$INSTDIR\_up_\resources\kill-backend-processes.ps1"
 !define ASTRBOT_BACKEND_CLEANUP_SCRIPT_INSTALL_ROOT "$INSTDIR\kill-backend-processes.ps1"
-!define ASTRBOT_BACKEND_CLEANUP_SCRIPT_UPDATER_FALLBACK "$INSTDIR\_up_\resources\kill-backend-processes.ps1"
 
 !macro NSIS_RUN_BACKEND_CLEANUP
   ; Ensure packaged backend processes do not keep install files locked.
   StrCpy $0 "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
   IfFileExists "$0" +2 0
     StrCpy $0 "powershell.exe"
-  StrCpy $1 "${ASTRBOT_BACKEND_CLEANUP_SCRIPT_INSTALL_ROOT}"
-  ; During updater-driven installs Tauri can stage the incoming bundle under `_up_\resources`
-  ; before files are copied into the final install root, so keep that path as a fallback.
+  ; Prefer the newly staged updater script under `_up_\resources` during upgrades
+  ; before falling back to the previously installed root-level cleanup script.
+  StrCpy $1 "${ASTRBOT_BACKEND_CLEANUP_SCRIPT_UPDATER_STAGED}"
   IfFileExists "$1" +2 0
-    StrCpy $1 "${ASTRBOT_BACKEND_CLEANUP_SCRIPT_UPDATER_FALLBACK}"
-  IfFileExists "$1" 0 +3
+    StrCpy $1 "${ASTRBOT_BACKEND_CLEANUP_SCRIPT_INSTALL_ROOT}"
+  ${If} ${FileExists} "$1"
     nsExec::ExecToLog '"$0" -NoProfile -ExecutionPolicy Bypass -File "$1" -InstallDir "$INSTDIR"'
-    Goto +2
-  DetailPrint "Skip backend process cleanup: script not found: $1"
+    Pop $2
+    ${If} $2 != "0"
+      DetailPrint "Backend process cleanup failed with exit code $2."
+      Abort "Failed to stop running AstrBot backend processes (exit code $2). Please close AstrBot and retry."
+    ${EndIf}
+  ${Else}
+    DetailPrint "Skip backend process cleanup: script not found: $1"
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL
