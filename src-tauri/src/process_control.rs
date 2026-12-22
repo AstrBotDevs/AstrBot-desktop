@@ -17,14 +17,14 @@ use std::{
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, SetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
-        ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NOT_FOUND, ERROR_NO_MORE_FILES, FILETIME,
-        HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+        CloseHandle, DuplicateHandle, SetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
+        ERROR_BAD_LENGTH, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NOT_FOUND,
+        ERROR_NO_MORE_FILES, FILETIME, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE,
     },
     System::{
         Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-            TH32CS_SNAPPROCESS,
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, Thread32First, Thread32Next,
+            PROCESSENTRY32W, TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32,
         },
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicProcessIdList,
@@ -33,8 +33,9 @@ use windows_sys::Win32::{
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         },
         Threading::{
-            CreateEventW, GetExitCodeProcess, GetProcessTimes, OpenProcess, SetEvent,
-            TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+            CreateEventW, GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess,
+            OpenThread, ResumeThread, SetEvent, TerminateProcess, CREATE_SUSPENDED,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, THREAD_SUSPEND_RESUME,
         },
     },
 };
@@ -110,6 +111,7 @@ pub(crate) struct ActiveBackendStop {
     pub(crate) pid: u32,
     pub(crate) root_created_at: Option<u64>,
     pub(crate) process_job: Option<Arc<WindowsProcessJob>>,
+    pub(crate) pinned_root_handle: Option<Arc<PinnedProcessHandle>>,
     pub(crate) abort_graceful_wait: Arc<AtomicBool>,
 }
 
@@ -120,10 +122,28 @@ pub(crate) struct ActiveBackendStop {
 #[derive(Debug)]
 pub(crate) struct PendingDescendantCleanup {
     pub(crate) launcher_handle: Option<Child>,
+    pub(crate) pinned_root_handle: Option<Arc<PinnedProcessHandle>>,
     pub(crate) root_pid: u32,
     pub(crate) root_created_at: Option<u64>,
     pub(crate) process_job: Option<Arc<WindowsProcessJob>>,
     pub(crate) descendants: Vec<ProcessIdentity>,
+}
+
+#[cfg(target_os = "windows")]
+impl PendingDescendantCleanup {
+    pub(crate) fn is_root_pinned(&self) -> bool {
+        self.launcher_handle.is_some() || self.pinned_root_handle.is_some()
+    }
+
+    pub(crate) fn clone_or_duplicate_pinned_root(&self) -> Option<Arc<PinnedProcessHandle>> {
+        self.pinned_root_handle.clone().or_else(|| {
+            self.launcher_handle.as_ref().and_then(|child| {
+                PinnedProcessHandle::duplicate_from_child(child)
+                    .ok()
+                    .map(Arc::new)
+            })
+        })
+    }
 }
 
 /// Result of verifying a newly discovered candidate descendant against its expected parent PID.
@@ -376,6 +396,176 @@ impl WindowsProcessJob {
     }
 }
 
+/// Independently owned Win32 process handle pinning a PID against OS recycling.
+#[cfg(target_os = "windows")]
+pub(crate) struct PinnedProcessHandle {
+    handle: HANDLE,
+}
+
+#[cfg(target_os = "windows")]
+unsafe impl Send for PinnedProcessHandle {}
+#[cfg(target_os = "windows")]
+unsafe impl Sync for PinnedProcessHandle {}
+
+#[cfg(target_os = "windows")]
+impl std::fmt::Debug for PinnedProcessHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("PinnedProcessHandle([handle])")
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for PinnedProcessHandle {
+    fn drop(&mut self) {
+        close_handle(self.handle);
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl PinnedProcessHandle {
+    /// Duplicate a `Child` process handle with query-only access so a concurrent shutdown path
+    /// keeps the launcher PID pinned even if the original `Child` is later dropped elsewhere.
+    pub(crate) fn duplicate_from_child(child: &Child) -> io::Result<Self> {
+        let current_process = unsafe { GetCurrentProcess() };
+        let mut duplicated: HANDLE = std::ptr::null_mut();
+        let ok = unsafe {
+            DuplicateHandle(
+                current_process,
+                child.as_raw_handle() as HANDLE,
+                current_process,
+                &mut duplicated,
+                PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                0,
+            )
+        };
+        if ok == 0 || duplicated.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { handle: duplicated })
+    }
+
+    /// Open `pid` and retain the handle only when its creation time matches `expected_created_at`.
+    /// Works for both running and exited-but-still-pinned processes, returning `None` when the PID
+    /// is missing, inaccessible, or recycled.
+    pub(crate) fn open_verified(pid: u32, expected_created_at: u64) -> Option<Self> {
+        if pid == 0 {
+            return None;
+        }
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        let pinned = Self { handle };
+        match process_creation_time(pinned.handle) {
+            Some(actual_created_at) if actual_created_at == expected_created_at => Some(pinned),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn resume_suspended_child_threads(child: &Child) -> io::Result<()> {
+    let pid = child.id();
+    let min_entry_size =
+        std::mem::offset_of!(THREADENTRY32, th32OwnerProcessID) + std::mem::size_of::<u32>();
+
+    let mut thread_ids = Vec::new();
+    let mut snapshot_error = None;
+    for _ in 0..3 {
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snapshot == INVALID_HANDLE_VALUE {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error().map(|code| code as u32) == Some(ERROR_BAD_LENGTH) {
+                snapshot_error = Some(error);
+                continue;
+            }
+            return Err(error);
+        }
+        let snapshot = OwnedHandle(snapshot);
+        thread_ids.clear();
+
+        let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        if unsafe { Thread32First(snapshot.0, &mut entry) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        loop {
+            if entry.dwSize as usize >= min_entry_size && entry.th32OwnerProcessID == pid {
+                thread_ids.push(entry.th32ThreadID);
+            }
+            entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+            if unsafe { Thread32Next(snapshot.0, &mut entry) } == 0 {
+                let error = io::Error::last_os_error();
+                if is_process_snapshot_end_error(&error) {
+                    snapshot_error = None;
+                    break;
+                }
+                return Err(error);
+            }
+        }
+        break;
+    }
+
+    if let Some(error) = snapshot_error {
+        return Err(error);
+    }
+
+    let mut resumed_any = false;
+    let mut last_error: Option<io::Error> = None;
+    for thread_id in thread_ids {
+        let handle = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, thread_id) };
+        if handle.is_null() {
+            last_error = Some(io::Error::last_os_error());
+            continue;
+        }
+        let handle = OwnedHandle(handle);
+        let prev_suspend_count = unsafe { ResumeThread(handle.0) };
+        if prev_suspend_count == u32::MAX {
+            last_error = Some(io::Error::last_os_error());
+        } else if prev_suspend_count > 0 {
+            resumed_any = true;
+        }
+    }
+
+    if resumed_any {
+        return Ok(());
+    }
+    Err(last_error.unwrap_or_else(|| {
+        io::Error::other(format!(
+            "no suspended primary thread found for spawned process pid={pid}"
+        ))
+    }))
+}
+
+/// Spawn a Windows child process suspended, assign it to a new Job Object before its primary
+/// thread can execute or spawn descendants, and then resume execution.
+///
+/// If Job Object creation or assignment fails while suspended, the child is still resumed and
+/// the job error is returned so callers fall back to parent-verified descendant tracking without
+/// leaking a permanently suspended process. If resuming itself fails, the child is killed and
+/// reaped before returning `Err`.
+#[cfg(target_os = "windows")]
+pub(crate) fn spawn_child_with_windows_job(
+    command: &mut Command,
+    base_creation_flags: u32,
+) -> io::Result<(Child, io::Result<WindowsProcessJob>)> {
+    command.creation_flags(base_creation_flags | CREATE_SUSPENDED);
+    let mut child = command.spawn()?;
+    let job_result = WindowsProcessJob::create().and_then(|job| {
+        job.assign_child(&child)?;
+        Ok(job)
+    });
+    if let Err(resume_error) = resume_suspended_child_threads(&child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(job_result);
+        return Err(resume_error);
+    }
+    Ok((child, job_result))
+}
+
 #[cfg(any(target_os = "windows", test))]
 fn compute_windows_event_graceful_wait(timeout: Duration) -> Duration {
     timeout
@@ -518,37 +708,6 @@ fn collect_strict_descendants_from_roots(root_pids: &[u32], entries: &[(u32, u32
     descendants
 }
 
-#[cfg(target_os = "windows")]
-fn collect_descendant_parent_pairs(
-    root_pid: u32,
-    entries: &[(u32, u32)],
-) -> Vec<(u32, Option<u32>)> {
-    let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
-    for (pid, parent_pid) in entries {
-        children_by_parent
-            .entry(*parent_pid)
-            .or_default()
-            .push(*pid);
-    }
-
-    let mut tree = Vec::new();
-    let mut discovered: HashSet<u32> = HashSet::from([root_pid]);
-    let mut stack: Vec<u32> = vec![root_pid];
-    while let Some(parent_pid) = stack.pop() {
-        let Some(children) = children_by_parent.get(&parent_pid) else {
-            continue;
-        };
-        for &pid in children {
-            if discovered.insert(pid) {
-                tree.push((pid, Some(parent_pid)));
-                stack.push(pid);
-            }
-        }
-    }
-    tree.push((root_pid, None));
-    tree
-}
-
 #[cfg(test)]
 fn collect_descendant_processes(root_pid: u32, entries: &[(u32, u32)]) -> Vec<u32> {
     let mut tree = collect_strict_descendants_from_roots(&[root_pid], entries);
@@ -616,12 +775,6 @@ fn snapshot_process_parent_pairs() -> io::Result<Vec<(u32, u32)>> {
     close_handle(snapshot);
 
     Ok(entries)
-}
-
-#[cfg(target_os = "windows")]
-fn snapshot_process_tree_with_parents(root_pid: u32) -> io::Result<Vec<(u32, Option<u32>)>> {
-    let entries = snapshot_process_parent_pairs()?;
-    Ok(collect_descendant_parent_pairs(root_pid, &entries))
 }
 
 #[cfg(all(test, not(target_os = "windows")))]
@@ -1140,6 +1293,7 @@ fn collect_verified_descendants_from_entries<FP>(
     root_pid: u32,
     scan_roots: Vec<(u32, u64)>,
     by_pid: &mut HashMap<u32, ProcessIdentity>,
+    ordered_discovered: &mut Vec<ProcessIdentity>,
     entries: &[(u32, u32)],
     mut probe_candidate: FP,
     log: &dyn Fn(&str),
@@ -1197,13 +1351,12 @@ where
                     ) {
                         continue;
                     }
-                    by_pid.insert(
-                        desc_pid,
-                        ProcessIdentity {
-                            pid: desc_pid,
-                            created_at: Some(desc_ts),
-                        },
-                    );
+                    let identity = ProcessIdentity {
+                        pid: desc_pid,
+                        created_at: Some(desc_ts),
+                    };
+                    by_pid.insert(desc_pid, identity);
+                    ordered_discovered.push(identity);
                     stack.push((desc_pid, desc_ts));
                 }
             }
@@ -1276,10 +1429,12 @@ where
 
     match snapshot_pairs() {
         Ok(entries) => {
+            let mut ordered = Vec::new();
             if collect_verified_descendants_from_entries(
                 root_pid,
                 scan_roots,
                 &mut by_pid,
+                &mut ordered,
                 &entries,
                 probe_candidate,
                 log,
@@ -1332,16 +1487,30 @@ where
 fn capture_live_descendant_identities(
     root_pid: u32,
     root_created_at: Option<u64>,
+    root_handle_pinned: bool,
     previous: &[ProcessIdentity],
     log: &dyn Fn(&str),
 ) -> DescendantSnapshot {
     let mut by_pid: HashMap<u32, ProcessIdentity> = HashMap::new();
     let mut scan_roots: Vec<(u32, u64)> = Vec::new();
     let mut pinned_handles: Vec<OwnedHandle> = Vec::new();
+    let mut _pinned_root: Option<PinnedProcessHandle> = None;
     let mut incomplete = false;
 
     if let Some(root_ts) = root_created_at {
-        scan_roots.push((root_pid, root_ts));
+        if root_handle_pinned {
+            scan_roots.push((root_pid, root_ts));
+        } else if let Some(pinned) = PinnedProcessHandle::open_verified(root_pid, root_ts) {
+            _pinned_root = Some(pinned);
+            scan_roots.push((root_pid, root_ts));
+        } else {
+            // Never scan an unpinned root PID whose identity cannot be verified/pinned,
+            // or a recycled PID's unrelated children could be matched and terminated.
+            incomplete = true;
+            log(&format!(
+                "cannot verify or pin unpinned launcher handle before descendant scan: root_pid={root_pid}"
+            ));
+        }
     } else {
         incomplete = true;
         log(&format!(
@@ -1375,10 +1544,12 @@ fn capture_live_descendant_identities(
 
     match snapshot_process_parent_pairs() {
         Ok(entries) => {
+            let mut ordered = Vec::new();
             if collect_verified_descendants_from_entries(
                 root_pid,
                 scan_roots,
                 &mut by_pid,
+                &mut ordered,
                 &entries,
                 |desc_pid, expected_parent_pid| {
                     // Pin each newly discovered descendant and verify its live kernel parent PID
@@ -1485,7 +1656,7 @@ fn wait_for_child_exit_tracking_descendants(
             if process_job.is_some() {
                 DescendantSnapshot::default()
             } else {
-                capture_live_descendant_identities(root_pid, root_created_at, previous, log)
+                capture_live_descendant_identities(root_pid, root_created_at, true, previous, log)
             }
         },
     )
@@ -1657,12 +1828,15 @@ fn cleanup_windows_job_descendants_after_exit(
 /// Stop any backend descendant processes that survived after the launcher exited.
 ///
 /// Prefers the owning Windows Job Object (`JobObjectBasicProcessIdList` + `TerminateJobObject`)
-/// when available. When falling back to Toolhelp enumeration, the caller must still hold the
-/// launcher's `Child` handle while invoking this helper so Windows cannot recycle `root_pid`.
+/// when available. When falling back to Toolhelp enumeration, `root_handle_pinned` indicates
+/// whether the caller already holds an open handle to `root_pid` (such as `Child` or
+/// `PinnedProcessHandle`) preventing OS PID recycling; otherwise the fallback verifies and pins
+/// `root_pid` itself before scanning, failing closed if it cannot.
 #[cfg(target_os = "windows")]
 pub(crate) fn cleanup_windows_descendants_after_exit(
     root_pid: u32,
     root_created_at: Option<u64>,
+    root_handle_pinned: bool,
     process_job: Option<&WindowsProcessJob>,
     tracked: &mut Vec<ProcessIdentity>,
     wait_budget: Duration,
@@ -1683,85 +1857,41 @@ pub(crate) fn cleanup_windows_descendants_after_exit(
         root_pid,
         tracked,
         wait_budget,
-        |previous| capture_live_descendant_identities(root_pid, root_created_at, previous, log),
+        |previous| {
+            capture_live_descendant_identities(
+                root_pid,
+                root_created_at,
+                root_handle_pinned,
+                previous,
+                log,
+            )
+        },
         |identity| terminate_process_identity_windows(identity, log),
         probe_pid_windows,
         log,
     )
 }
 
-#[cfg(any(target_os = "windows", test))]
-fn should_terminate_native_tree_member(
-    is_root: bool,
-    root_created_at: Option<u64>,
-    actual_created_at: Option<u64>,
-    root_handle_pinned: bool,
-) -> bool {
-    if is_root {
-        match root_created_at {
-            Some(expected_ts) => actual_created_at == Some(expected_ts),
-            None => root_handle_pinned,
-        }
-    } else {
-        is_plausible_descendant_creation_time(root_created_at, actual_created_at)
-    }
-}
-
 #[cfg(target_os = "windows")]
-fn terminate_verified_native_descendant(
-    pid: u32,
-    expected_parent_pid: u32,
+pub(crate) fn terminate_job_or_native_tree(
+    root_pid: u32,
     root_created_at: Option<u64>,
+    root_handle_pinned: bool,
+    process_job: Option<&WindowsProcessJob>,
+    context: &str,
     log: &dyn Fn(&str),
 ) {
-    let handle = unsafe {
-        OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
-            0,
-            pid,
-        )
-    };
-    if handle.is_null() {
-        let error = io::Error::last_os_error();
-        if !is_expected_shutdown_termination_error(&error) {
-            log(&format!(
-                "native Windows process termination open failed: pid={pid}, error={error}"
-            ));
+    if let Some(job) = process_job {
+        if let Err(error) = job.terminate(1) {
+            if !is_expected_shutdown_termination_error(&error) {
+                log(&format!(
+                    "Windows job object termination failed ({context}); falling back to native tree termination: pid={root_pid}, error={error}"
+                ));
+            }
+            terminate_process_tree_native(root_pid, root_created_at, root_handle_pinned, log);
         }
-        return;
-    }
-    let handle = OwnedHandle(handle);
-
-    let mut exit_code: u32 = 0;
-    if unsafe { GetExitCodeProcess(handle.0, &mut exit_code) } != 0
-        && exit_code != STILL_ACTIVE as u32
-    {
-        return;
-    }
-
-    let actual_parent_pid = process_parent_pid(handle.0);
-    if actual_parent_pid != Some(expected_parent_pid) {
-        log(&format!(
-            "skipping native Windows descendant termination: inherited parent PID mismatch for pid={pid} (expected={expected_parent_pid}, actual={actual_parent_pid:?})"
-        ));
-        return;
-    }
-
-    let actual_created_at = process_creation_time(handle.0);
-    if !should_terminate_native_tree_member(false, root_created_at, actual_created_at, false) {
-        log(&format!(
-            "skipping native Windows descendant termination: unverified or older creation timestamp for pid={pid}"
-        ));
-        return;
-    }
-
-    if unsafe { TerminateProcess(handle.0, 1) } == 0 {
-        let error = io::Error::last_os_error();
-        if !is_expected_shutdown_termination_error(&error) {
-            log(&format!(
-                "native Windows process termination failed: pid={pid}, error={error}"
-            ));
-        }
+    } else {
+        terminate_process_tree_native(root_pid, root_created_at, root_handle_pinned, log);
     }
 }
 
@@ -1772,8 +1902,9 @@ pub(crate) fn terminate_process_tree_native(
     root_handle_pinned: bool,
     log: &dyn Fn(&str),
 ) {
-    // When the caller does not hold `Child` (e.g. system-shutdown handoff timeout),
-    // verify and pin `root_pid` before snapshotting so a recycled PID is never scanned or killed.
+    // When the caller does not hold a pinned root handle (e.g. system-shutdown handoff timeout
+    // without a duplicated handle), verify and pin `root_pid` before snapshotting so a recycled
+    // PID is never scanned or killed.
     let _pinned_root = if !root_handle_pinned {
         match probe_and_pin_tracked_descendant_windows(ProcessIdentity {
             pid: root_pid,
@@ -1792,47 +1923,79 @@ pub(crate) fn terminate_process_tree_native(
         None
     };
 
-    let process_tree = match snapshot_process_tree_with_parents(root_pid) {
-        Ok(process_tree) => process_tree,
-        Err(error) => {
-            log(&format!(
-                "native Windows process tree snapshot failed: pid={root_pid}, error={error}"
-            ));
-            vec![(root_pid, None)]
-        }
-    };
+    let mut pinned_handles: Vec<OwnedHandle> = Vec::new();
+    let mut verified_descendants: Vec<ProcessIdentity> = Vec::new();
 
-    for (pid, expected_parent_pid) in process_tree {
-        if pid == root_pid {
-            if root_created_at.is_some() {
-                if let Err(error) = terminate_process_identity_windows(
-                    ProcessIdentity {
-                        pid: root_pid,
-                        created_at: root_created_at,
+    if let Some(root_ts) = root_created_at {
+        match snapshot_process_parent_pairs() {
+            Ok(entries) => {
+                let mut by_pid: HashMap<u32, ProcessIdentity> = HashMap::new();
+                let _ = collect_verified_descendants_from_entries(
+                    root_pid,
+                    vec![(root_pid, root_ts)],
+                    &mut by_pid,
+                    &mut verified_descendants,
+                    &entries,
+                    |desc_pid, expected_parent_pid| {
+                        // Verify and pin each parent before traversing its children so rejected
+                        // ancestry branches are pruned and PIDs cannot recycle mid-traversal.
+                        let (probe, handle) = probe_and_pin_candidate_descendant_windows(
+                            desc_pid,
+                            expected_parent_pid,
+                        );
+                        if let Some(handle) = handle {
+                            pinned_handles.push(handle);
+                        }
+                        probe
                     },
                     log,
-                ) {
-                    if !is_expected_shutdown_termination_error(&error) {
-                        log(&format!(
-                            "native Windows root process termination failed: pid={root_pid}, error={error}"
-                        ));
-                    }
-                }
-            } else if root_handle_pinned {
-                if let Err(error) = terminate_process_by_pid(root_pid) {
-                    if !is_expected_shutdown_termination_error(&error) {
-                        log(&format!(
-                            "native Windows root process termination failed: pid={root_pid}, error={error}"
-                        ));
-                    }
-                }
+                );
             }
-            continue;
-        }
-        if let Some(expected_parent_pid) = expected_parent_pid {
-            terminate_verified_native_descendant(pid, expected_parent_pid, root_created_at, log);
+            Err(error) => {
+                log(&format!(
+                    "native Windows process tree snapshot failed: pid={root_pid}, error={error}"
+                ));
+            }
         }
     }
+
+    // Terminate verified descendants deepest-first while all discovered handles remain pinned.
+    for identity in verified_descendants.into_iter().rev() {
+        if let Err(error) = terminate_process_identity_windows(identity, log) {
+            if !is_expected_shutdown_termination_error(&error) {
+                log(&format!(
+                    "native Windows descendant termination failed: pid={}, error={error}",
+                    identity.pid
+                ));
+            }
+        }
+    }
+
+    if root_created_at.is_some() {
+        if let Err(error) = terminate_process_identity_windows(
+            ProcessIdentity {
+                pid: root_pid,
+                created_at: root_created_at,
+            },
+            log,
+        ) {
+            if !is_expected_shutdown_termination_error(&error) {
+                log(&format!(
+                    "native Windows root process termination failed: pid={root_pid}, error={error}"
+                ));
+            }
+        }
+    } else if root_handle_pinned {
+        if let Err(error) = terminate_process_by_pid(root_pid) {
+            if !is_expected_shutdown_termination_error(&error) {
+                log(&format!(
+                    "native Windows root process termination failed: pid={root_pid}, error={error}"
+                ));
+            }
+        }
+    }
+
+    drop(pinned_handles);
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -1946,8 +2109,13 @@ where
     let root_created_at = process_creation_time(child.as_raw_handle() as HANDLE);
     let mut tracked_descendants = initial_descendants.to_vec();
     if process_job.is_none() {
-        let initial_snapshot =
-            capture_live_descendant_identities(pid, root_created_at, &tracked_descendants, &log);
+        let initial_snapshot = capture_live_descendant_identities(
+            pid,
+            root_created_at,
+            true,
+            &tracked_descendants,
+            &log,
+        );
         update_tracked_descendants(&mut tracked_descendants, &initial_snapshot);
     }
 
@@ -1976,6 +2144,7 @@ where
                                 cleanup_windows_descendants_after_exit(
                                     pid,
                                     root_created_at,
+                                    true,
                                     process_job,
                                     tracked,
                                     first_cleanup_budget,
@@ -1983,28 +2152,20 @@ where
                                 )
                             },
                             || {
-                                if let Some(job) = process_job {
-                                    if let Err(error) = job.terminate(1) {
-                                        if !is_expected_shutdown_termination_error(&error) {
-                                            log(&format!(
-                                                "Windows job object termination failed during system shutdown; falling back to native tree termination: pid={pid}, error={error}"
-                                            ));
-                                        }
-                                        terminate_process_tree_native(
-                                            pid,
-                                            root_created_at,
-                                            true,
-                                            &log,
-                                        );
-                                    }
-                                } else {
-                                    terminate_process_tree_native(pid, root_created_at, true, &log);
-                                }
+                                terminate_job_or_native_tree(
+                                    pid,
+                                    root_created_at,
+                                    true,
+                                    process_job,
+                                    "system shutdown post-exit fallback",
+                                    &log,
+                                );
                             },
                             |tracked| {
                                 cleanup_windows_descendants_after_exit(
                                     pid,
                                     root_created_at,
+                                    true,
                                     process_job,
                                     tracked,
                                     timeout.saturating_sub(start.elapsed()),
@@ -2032,18 +2193,14 @@ where
         }
     }
 
-    if let Some(job) = process_job {
-        if let Err(error) = job.terminate(1) {
-            if !is_expected_shutdown_termination_error(&error) {
-                log(&format!(
-                    "Windows job object termination failed during system shutdown; falling back to native tree termination: pid={pid}, error={error}"
-                ));
-            }
-            terminate_process_tree_native(pid, root_created_at, true, &log);
-        }
-    } else {
-        terminate_process_tree_native(pid, root_created_at, true, &log);
-    }
+    terminate_job_or_native_tree(
+        pid,
+        root_created_at,
+        true,
+        process_job,
+        "system shutdown",
+        &log,
+    );
     let child_exited = wait_for_child_exit_tracking_descendants(
         child,
         root_created_at,
@@ -2062,6 +2219,7 @@ where
     if cleanup_windows_descendants_after_exit(
         pid,
         root_created_at,
+        true,
         process_job,
         &mut tracked_descendants,
         timeout.saturating_sub(start.elapsed()),
@@ -2093,8 +2251,13 @@ where
     let root_created_at = process_creation_time(child.as_raw_handle() as HANDLE);
     let mut tracked_descendants = initial_descendants.to_vec();
     if process_job.is_none() {
-        let initial_snapshot =
-            capture_live_descendant_identities(pid, root_created_at, &tracked_descendants, &log);
+        let initial_snapshot = capture_live_descendant_identities(
+            pid,
+            root_created_at,
+            true,
+            &tracked_descendants,
+            &log,
+        );
         update_tracked_descendants(&mut tracked_descendants, &initial_snapshot);
     }
 
@@ -2123,6 +2286,7 @@ where
                         if cleanup_windows_descendants_after_exit(
                             pid,
                             root_created_at,
+                            true,
                             process_job,
                             &mut tracked_descendants,
                             descendant_wait,
@@ -2180,6 +2344,7 @@ where
                 return if cleanup_windows_descendants_after_exit(
                     pid,
                     root_created_at,
+                    true,
                     process_job,
                     &mut tracked_descendants,
                     descendant_wait,
@@ -2247,6 +2412,7 @@ where
             return if cleanup_windows_descendants_after_exit(
                 pid,
                 root_created_at,
+                true,
                 process_job,
                 &mut tracked_descendants,
                 descendant_wait,
@@ -2302,6 +2468,7 @@ where
     if cleanup_windows_descendants_after_exit(
         pid,
         root_created_at,
+        true,
         process_job,
         &mut tracked_descendants,
         descendant_wait,
@@ -2718,62 +2885,67 @@ mod tests {
     }
 
     #[test]
-    fn native_tree_member_verification_rejects_recycled_root_and_unverified_descendants() {
-        // Root must match exact captured timestamp when available, regardless of pin state.
-        assert!(should_terminate_native_tree_member(
-            true,
-            Some(100),
-            Some(100),
-            false
-        ));
-        assert!(!should_terminate_native_tree_member(
-            true,
-            Some(100),
-            Some(200),
-            false
-        ));
-        assert!(!should_terminate_native_tree_member(
-            true,
-            Some(100),
-            Some(200),
-            true
-        ));
-        assert!(!should_terminate_native_tree_member(
-            true,
-            Some(100),
-            None,
-            false
-        ));
-        assert!(!should_terminate_native_tree_member(
-            true, None, None, false
-        ));
-        assert!(should_terminate_native_tree_member(true, None, None, true));
+    fn verified_native_tree_traversal_prunes_rejected_ancestry_branches() {
+        // Root PID 10 (ts=1000).
+        // - PID 20 (stale parent=10, ts=500 < 1000) predates the launcher; its newer child
+        //   PID 30 (parent=20, ts=1200 >= 1000) MUST NOT be visited or terminated.
+        // - PID 40 (parent=10) fails parent verification (ParentMismatch); its newer child
+        //   PID 41 (parent=40, ts=1300) MUST NOT be visited.
+        // - PID 50 (parent=10, ts=1050) and grandchild PID 51 (parent=50, ts=1100) are valid
+        //   and must be discovered parent-before-child so reverse iteration kills deepest-first.
+        let entries = vec![(20, 10), (30, 20), (40, 10), (41, 40), (50, 10), (51, 50)];
+        let mut by_pid = HashMap::new();
+        let mut ordered = Vec::new();
+        let mut visited_pids = Vec::new();
+        let incomplete = collect_verified_descendants_from_entries(
+            10,
+            vec![(10, 1000)],
+            &mut by_pid,
+            &mut ordered,
+            &entries,
+            |pid, expected_parent| {
+                visited_pids.push((pid, expected_parent));
+                match (pid, expected_parent) {
+                    (20, 10) => CandidateDescendantProbe::Alive {
+                        created_at: Some(500),
+                    },
+                    (30, 20) => CandidateDescendantProbe::Alive {
+                        created_at: Some(1200),
+                    },
+                    (40, 10) => CandidateDescendantProbe::ParentMismatch,
+                    (41, 40) => CandidateDescendantProbe::Alive {
+                        created_at: Some(1300),
+                    },
+                    (50, 10) => CandidateDescendantProbe::Alive {
+                        created_at: Some(1050),
+                    },
+                    (51, 50) => CandidateDescendantProbe::Alive {
+                        created_at: Some(1100),
+                    },
+                    _ => CandidateDescendantProbe::Missing,
+                }
+            },
+            &|_| {},
+        );
 
-        // Descendants require both timestamps and descendant_ts >= root_ts.
-        assert!(should_terminate_native_tree_member(
-            false,
-            Some(100),
-            Some(120),
-            true
-        ));
-        assert!(!should_terminate_native_tree_member(
-            false,
-            Some(100),
-            Some(99),
-            true
-        ));
-        assert!(!should_terminate_native_tree_member(
-            false,
-            Some(100),
-            None,
-            true
-        ));
-        assert!(!should_terminate_native_tree_member(
-            false,
-            None,
-            Some(120),
-            true
-        ));
+        assert!(!incomplete);
+        assert_eq!(
+            ordered,
+            vec![
+                ProcessIdentity {
+                    pid: 50,
+                    created_at: Some(1050),
+                },
+                ProcessIdentity {
+                    pid: 51,
+                    created_at: Some(1100),
+                },
+            ]
+        );
+        assert!(
+            !visited_pids.iter().any(|(pid, _)| *pid == 30 || *pid == 41),
+            "children of rejected ancestors must never be probed or terminated: {visited_pids:?}"
+        );
     }
 
     #[test]
@@ -2904,7 +3076,8 @@ mod tests {
         let mut descendants = Vec::new();
         while Instant::now() < deadline {
             descendants =
-                capture_live_descendant_identities(root_pid, root_created_at, &[], &|_| {}).live;
+                capture_live_descendant_identities(root_pid, root_created_at, true, &[], &|_| {})
+                    .live;
             if !descendants.is_empty() && launcher.try_wait().ok().flatten().is_some() {
                 break;
             }
@@ -2987,17 +3160,16 @@ mod tests {
     #[cfg(target_os = "windows")]
     fn windows_process_job_terminates_surviving_grandchild_after_launcher_exits() {
         let event = WindowsShutdownEvent::create().expect("create shutdown event");
-        let job = WindowsProcessJob::create().expect("create Windows job object");
-        let mut launcher = Command::new("cmd.exe")
+        let mut command = Command::new("cmd.exe");
+        command
             .args(["/C", "start /B ping.exe -n 30 127.0.0.1 >NUL & exit 0"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(WINDOWS_CREATE_NO_WINDOW)
-            .spawn()
-            .expect("spawn launcher cmd");
-        job.assign_child(&launcher)
-            .expect("assign launcher to Windows job object");
+            .stderr(Stdio::null());
+        let (mut launcher, job_result) =
+            spawn_child_with_windows_job(&mut command, WINDOWS_CREATE_NO_WINDOW)
+                .expect("spawn launcher cmd suspended and assign job before execution");
+        let job = job_result.expect("create and assign Windows job object");
 
         let root_pid = launcher.id();
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -3038,6 +3210,46 @@ mod tests {
             remaining.is_empty(),
             "job object must contain zero live descendants after stop: {remaining:?}"
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn windows_spawn_child_with_job_assigns_before_launcher_executes() {
+        // Repeat a fast launcher-that-spawns-and-exits sequence to verify CREATE_SUSPENDED
+        // guarantees job assignment happens before the launcher can spawn any child.
+        for _ in 0..3 {
+            let mut command = Command::new("cmd.exe");
+            command
+                .args(["/C", "start /B ping.exe -n 30 127.0.0.1 >NUL & exit 0"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let (mut launcher, job_result) =
+                spawn_child_with_windows_job(&mut command, WINDOWS_CREATE_NO_WINDOW)
+                    .expect("spawn launcher suspended with job");
+            let job = job_result.expect("job creation and assignment must succeed while suspended");
+            let root_pid = launcher.id();
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut saw_descendant = false;
+            while Instant::now() < deadline {
+                if !job
+                    .live_descendant_pids(root_pid)
+                    .expect("query job descendants")
+                    .is_empty()
+                {
+                    saw_descendant = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            let _ = job.terminate(1);
+            let _ = launcher.wait();
+            assert!(
+                saw_descendant,
+                "fast descendant must always be captured by the Job Object assigned before resume"
+            );
+        }
     }
 
     fn test_identity(pid: u32, created_at: Option<u64>) -> ProcessIdentity {

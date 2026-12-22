@@ -27,6 +27,13 @@ jobs:
           printf '%s\n' '{}' > resources/backend/runtime-manifest.json
       - name: Test Winsock startup probes
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked loopback_probe_
+      - name: Test Windows process shutdown and cleanup
+        run: >-
+          cargo test --manifest-path src-tauri/Cargo.toml --locked --
+          process_control::tests
+          backend::process_lifecycle::tests
+          backend::launch::tests::spawn_backend_command_
+          backend::readiness::tests::live_child_pid_clears_shutdown_event
 
   rust:
     name: rustfmt + clippy + check

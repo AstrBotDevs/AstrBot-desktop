@@ -9,9 +9,6 @@ use std::{
     time::Duration,
 };
 
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
-
 use serde::Deserialize;
 use serde_json::Value;
 use tauri::AppHandle;
@@ -457,11 +454,11 @@ impl BackendState {
         let mut log = |message: &str| append_desktop_log(message);
         configure_desktop_dashboard_environment(&mut command, plan.root_dir.as_deref(), &mut log);
         #[cfg(target_os = "windows")]
-        {
-            if plan.packaged_mode {
-                command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
-            }
-        }
+        let creation_flags = if plan.packaged_mode {
+            CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+        } else {
+            0
+        };
 
         mark_as_desktop_managed(
             &mut command,
@@ -548,6 +545,8 @@ impl BackendState {
             &mut command,
             plan,
             #[cfg(target_os = "windows")]
+            creation_flags,
+            #[cfg(target_os = "windows")]
             shutdown_event,
             #[cfg(test)]
             || {},
@@ -574,6 +573,8 @@ impl BackendState {
             command,
             plan,
             #[cfg(target_os = "windows")]
+            0,
+            #[cfg(target_os = "windows")]
             None,
             after_quitting_check,
         )
@@ -584,6 +585,7 @@ impl BackendState {
         &self,
         command: &mut Command,
         plan: &crate::LaunchPlan,
+        #[cfg(target_os = "windows")] creation_flags: u32,
         #[cfg(target_os = "windows")] shutdown_event: Option<
             crate::process_control::WindowsShutdownEvent,
         >,
@@ -619,6 +621,30 @@ impl BackendState {
                     .to_string(),
             );
         }
+        #[cfg(target_os = "windows")]
+        let (child, process_job) = {
+            let (child, job_result) =
+                crate::process_control::spawn_child_with_windows_job(command, creation_flags)
+                    .map_err(|error| {
+                        format!(
+                            "Failed to spawn backend process with command {:?}: {}",
+                            build_debug_command(plan),
+                            error
+                        )
+                    })?;
+            let child_pid = child.id();
+            let process_job = match job_result {
+                Ok(job) => Some(std::sync::Arc::new(job)),
+                Err(error) => {
+                    append_desktop_log(&format!(
+                        "failed to create or assign Windows backend job object; descendant cleanup will use parent-verified fallback: pid={child_pid}, error={error}"
+                    ));
+                    None
+                }
+            };
+            (child, process_job)
+        };
+        #[cfg(not(target_os = "windows"))]
         let child = command.spawn().map_err(|error| {
             format!(
                 "Failed to spawn backend process with command {:?}: {}",
@@ -627,24 +653,6 @@ impl BackendState {
             )
         })?;
         let child_pid = child.id();
-        #[cfg(target_os = "windows")]
-        let process_job = match crate::process_control::WindowsProcessJob::create() {
-            Ok(job) => match job.assign_child(&child) {
-                Ok(()) => Some(std::sync::Arc::new(job)),
-                Err(error) => {
-                    append_desktop_log(&format!(
-                        "failed to assign Windows backend process to job object; descendant cleanup will use parent-verified fallback: pid={child_pid}, error={error}"
-                    ));
-                    None
-                }
-            },
-            Err(error) => {
-                append_desktop_log(&format!(
-                    "failed to create Windows backend job object; descendant cleanup will use parent-verified fallback: pid={child_pid}, error={error}"
-                ));
-                None
-            }
-        };
         append_desktop_log(&format!(
             "spawned backend: cmd={:?}, cwd={}",
             build_debug_command(plan),
