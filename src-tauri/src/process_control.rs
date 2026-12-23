@@ -33,9 +33,10 @@ use windows_sys::Win32::{
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         },
         Threading::{
-            CreateEventW, GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess,
-            OpenThread, ResumeThread, SetEvent, TerminateProcess, CREATE_SUSPENDED,
-            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, THREAD_SUSPEND_RESUME,
+            CreateEventW, GetCurrentProcess, GetExitCodeProcess, GetProcessIdOfThread,
+            GetProcessTimes, OpenProcess, OpenThread, ResumeThread, SetEvent, TerminateProcess,
+            CREATE_SUSPENDED, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+            THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
         },
     },
 };
@@ -464,6 +465,59 @@ impl PinnedProcessHandle {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug)]
+enum ThreadResumeAttempt {
+    /// Thread verified to belong to the child and transitioned from suspend count 1 to runnable.
+    ResumedToRunnable,
+    /// Thread verified to belong to the child and was already runnable (previous suspend count 0).
+    AlreadyRunnable,
+    /// Thread verified to belong to the child but stayed suspended after `ResumeThread` (> 1).
+    StillSuspended { thread_id: u32, prev_count: u32 },
+    /// Opened thread belongs to another process (TID recycled between snapshot and `OpenThread`).
+    OwnerMismatch,
+    /// Opening, verifying ownership of, or resuming the thread failed.
+    Failed(io::Error),
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn resume_suspended_child_threads_with<F>(
+    pid: u32,
+    thread_ids: &[u32],
+    mut resume_thread: F,
+) -> io::Result<()>
+where
+    F: FnMut(u32) -> ThreadResumeAttempt,
+{
+    let mut resumed_to_runnable = false;
+    for &thread_id in thread_ids {
+        match resume_thread(thread_id) {
+            ThreadResumeAttempt::ResumedToRunnable => {
+                resumed_to_runnable = true;
+            }
+            ThreadResumeAttempt::AlreadyRunnable | ThreadResumeAttempt::OwnerMismatch => {}
+            ThreadResumeAttempt::StillSuspended {
+                thread_id,
+                prev_count,
+            } => {
+                return Err(io::Error::other(format!(
+                    "thread tid={thread_id} of spawned process pid={pid} remained suspended after ResumeThread (previous suspend count={prev_count})"
+                )));
+            }
+            ThreadResumeAttempt::Failed(error) => {
+                return Err(error);
+            }
+        }
+    }
+
+    if resumed_to_runnable {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "no suspended primary thread transitioned to runnable for spawned process pid={pid}"
+    )))
+}
+
 #[cfg(target_os = "windows")]
 fn resume_suspended_child_threads(child: &Child) -> io::Result<()> {
     let pid = child.id();
@@ -512,31 +566,36 @@ fn resume_suspended_child_threads(child: &Child) -> io::Result<()> {
         return Err(error);
     }
 
-    let mut resumed_any = false;
-    let mut last_error: Option<io::Error> = None;
-    for thread_id in thread_ids {
-        let handle = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, thread_id) };
+    resume_suspended_child_threads_with(pid, &thread_ids, |thread_id| {
+        let handle = unsafe {
+            OpenThread(
+                THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION,
+                0,
+                thread_id,
+            )
+        };
         if handle.is_null() {
-            last_error = Some(io::Error::last_os_error());
-            continue;
+            return ThreadResumeAttempt::Failed(io::Error::last_os_error());
         }
         let handle = OwnedHandle(handle);
-        let prev_suspend_count = unsafe { ResumeThread(handle.0) };
-        if prev_suspend_count == u32::MAX {
-            last_error = Some(io::Error::last_os_error());
-        } else if prev_suspend_count > 0 {
-            resumed_any = true;
+        let owner_pid = unsafe { GetProcessIdOfThread(handle.0) };
+        if owner_pid == 0 {
+            return ThreadResumeAttempt::Failed(io::Error::last_os_error());
         }
-    }
-
-    if resumed_any {
-        return Ok(());
-    }
-    Err(last_error.unwrap_or_else(|| {
-        io::Error::other(format!(
-            "no suspended primary thread found for spawned process pid={pid}"
-        ))
-    }))
+        if owner_pid != pid {
+            return ThreadResumeAttempt::OwnerMismatch;
+        }
+        let prev_suspend_count = unsafe { ResumeThread(handle.0) };
+        match prev_suspend_count {
+            u32::MAX => ThreadResumeAttempt::Failed(io::Error::last_os_error()),
+            1 => ThreadResumeAttempt::ResumedToRunnable,
+            0 => ThreadResumeAttempt::AlreadyRunnable,
+            other => ThreadResumeAttempt::StillSuspended {
+                thread_id,
+                prev_count: other,
+            },
+        }
+    })
 }
 
 /// Spawn a Windows child process suspended, assign it to a new Job Object before its primary
@@ -1484,7 +1543,7 @@ where
 }
 
 #[cfg(target_os = "windows")]
-fn capture_live_descendant_identities(
+pub(crate) fn capture_live_descendant_identities(
     root_pid: u32,
     root_created_at: Option<u64>,
     root_handle_pinned: bool,
@@ -1595,7 +1654,10 @@ fn merge_tracked_descendants(tracked: &mut Vec<ProcessIdentity>, live: &[Process
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn update_tracked_descendants(tracked: &mut Vec<ProcessIdentity>, snapshot: &DescendantSnapshot) {
+pub(crate) fn update_tracked_descendants(
+    tracked: &mut Vec<ProcessIdentity>,
+    snapshot: &DescendantSnapshot,
+) {
     if !snapshot.incomplete {
         *tracked = snapshot.live.clone();
     } else {
@@ -2519,6 +2581,83 @@ where
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn resume_suspended_child_threads_requires_confirmed_runnable_without_masking_failures() {
+        assert!(
+            resume_suspended_child_threads_with(42, &[100], |_| {
+                ThreadResumeAttempt::ResumedToRunnable
+            })
+            .is_ok(),
+            "previous suspend count 1 confirms transition to runnable"
+        );
+        assert!(
+            resume_suspended_child_threads_with(42, &[100, 101], |tid| match tid {
+                100 => ThreadResumeAttempt::AlreadyRunnable,
+                _ => ThreadResumeAttempt::ResumedToRunnable,
+            })
+            .is_ok(),
+            "already-runnable auxiliary thread must not block confirmed primary resume"
+        );
+
+        let still_suspended = resume_suspended_child_threads_with(42, &[100], |tid| {
+            ThreadResumeAttempt::StillSuspended {
+                thread_id: tid,
+                prev_count: 2,
+            }
+        })
+        .expect_err("previous suspend count 2 leaves thread suspended and must fail");
+        assert!(still_suspended
+            .to_string()
+            .contains("previous suspend count=2"));
+
+        // Success on another enumerated thread must never mask a failure or still-suspended thread,
+        // regardless of enumeration order.
+        for thread_order in [&[100_u32, 101][..], &[101, 100][..]] {
+            let masked_still_suspended =
+                resume_suspended_child_threads_with(42, thread_order, |tid| match tid {
+                    100 => ThreadResumeAttempt::StillSuspended {
+                        thread_id: tid,
+                        prev_count: 2,
+                    },
+                    _ => ThreadResumeAttempt::ResumedToRunnable,
+                });
+            assert!(
+                masked_still_suspended.is_err(),
+                "another thread returning 1 must not mask still-suspended thread (order={thread_order:?})"
+            );
+
+            let masked_error =
+                resume_suspended_child_threads_with(42, thread_order, |tid| match tid {
+                    100 => ThreadResumeAttempt::Failed(io::Error::other("open failed")),
+                    _ => ThreadResumeAttempt::ResumedToRunnable,
+                });
+            assert!(
+                masked_error.is_err(),
+                "another thread returning 1 must not mask a thread failure (order={thread_order:?})"
+            );
+        }
+
+        assert!(
+            resume_suspended_child_threads_with(42, &[100], |_| ThreadResumeAttempt::OwnerMismatch)
+                .is_err(),
+            "recycled TID belonging to another process must not report launch success"
+        );
+        assert!(
+            resume_suspended_child_threads_with(42, &[100], |_| {
+                ThreadResumeAttempt::AlreadyRunnable
+            })
+            .is_err(),
+            "already-runnable count 0 alone must not count as resuming the suspended primary thread"
+        );
+        assert!(
+            resume_suspended_child_threads_with(42, &[], |_| {
+                ThreadResumeAttempt::ResumedToRunnable
+            })
+            .is_err(),
+            "empty thread list must fail"
+        );
+    }
 
     #[test]
     fn collect_descendant_processes_deduplicates_with_cycles() {

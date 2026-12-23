@@ -345,7 +345,7 @@ impl BackendState {
         (http_status, tcp_reachable)
     }
 
-    fn live_child_pid(&self) -> Result<u32, String> {
+    pub(crate) fn live_child_pid(&self) -> Result<u32, String> {
         let mut guard = self
             .child
             .lock()
@@ -357,10 +357,14 @@ impl BackendState {
                 Ok(Some(status)) => {
                     #[cfg(target_os = "windows")]
                     {
-                        self.clear_shutdown_event_for_pid(pid);
-                        self.clear_process_job_for_pid(pid);
+                        if let Some(exited_child) = guard.take() {
+                            self.reap_exited_child_locked(exited_child);
+                        }
                     }
-                    *guard = None;
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        *guard = None;
+                    }
                     Err(format!(
                         "Backend process exited before becoming reachable: {status}"
                     ))
@@ -1003,5 +1007,6 @@ mod tests {
         assert!(err.contains("exited before becoming reachable"));
         assert!(state.child.lock().unwrap().is_none());
         assert!(state.shutdown_event.lock().unwrap().is_none());
+        assert!(!state.has_active_stop_or_pending_descendant_cleanup());
     }
 }

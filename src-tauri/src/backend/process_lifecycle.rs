@@ -469,7 +469,10 @@ impl BackendState {
     ) -> Result<(), String> {
         let pid = pending.root_pid;
         self.restart_stop_pid.store(pid, Ordering::Release);
-        let identity = self.stop_identity(pid);
+        let mut identity = self.stop_identity(pid);
+        if identity.created_at.is_none() {
+            identity.created_at = pending.root_created_at;
+        }
 
         let cleaned = process_control::cleanup_windows_descendants_after_exit(
             pending.root_pid,
@@ -1454,6 +1457,103 @@ impl BackendState {
         }
     }
 
+    /// Reap an exited Windows child while the caller still holds `self.child`.
+    ///
+    /// Preserves the exited launcher handle (pinning `root_pid` against OS PID recycling) and
+    /// any owning Job Object in `pending_descendant_cleanup` whenever live descendants exist or
+    /// verification is incomplete, so a subsequent stop cleans them up regardless of which thread
+    /// observed the exit first. Releases handles immediately when zero descendants remain so
+    /// startup retries are not blocked after a clean crash.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn reap_exited_child_locked(&self, child: std::process::Child) {
+        let pid = child.id();
+        let root_created_at = process_control::capture_child_creation_time(&child);
+        // Lock order: caller holds `child` -> acquire `pending_descendant_cleanup` ->
+        // `shutdown_event` -> `process_job`.
+        let mut pending_guard = match self.pending_descendant_cleanup.lock() {
+            Ok(guard) => guard,
+            Err(error) => {
+                append_desktop_log(&format!(
+                    "backend pending descendant cleanup lock poisoned on early reap: pid={pid}, error={error}"
+                ));
+                error.into_inner()
+            }
+        };
+        let existing_pending = if pending_guard
+            .as_ref()
+            .is_some_and(|pending| pending.root_pid == pid)
+        {
+            pending_guard.take()
+        } else {
+            None
+        };
+
+        self.clear_shutdown_event_for_pid(pid);
+        let process_job = self.take_process_job(pid).or_else(|| {
+            existing_pending
+                .as_ref()
+                .and_then(|pending| pending.process_job.clone())
+        });
+        let existing_descendants = existing_pending
+            .as_ref()
+            .map(|pending| pending.descendants.clone())
+            .unwrap_or_default();
+
+        let pending_descendants = if let Some(job) = process_job.as_deref() {
+            match job.live_descendant_pids(pid) {
+                Ok(live_pids) if live_pids.is_empty() && existing_descendants.is_empty() => None,
+                Ok(_) => Some(existing_descendants),
+                Err(error) => {
+                    append_desktop_log(&format!(
+                        "failed to query Windows job object on early launcher exit; deferring descendant cleanup to stop: pid={pid}, error={error}"
+                    ));
+                    Some(existing_descendants)
+                }
+            }
+        } else {
+            let snapshot = process_control::capture_live_descendant_identities(
+                pid,
+                root_created_at,
+                true,
+                &existing_descendants,
+                &append_desktop_log,
+            );
+            if snapshot.live.is_empty() && !snapshot.incomplete {
+                None
+            } else {
+                let mut descendants = existing_descendants;
+                process_control::update_tracked_descendants(&mut descendants, &snapshot);
+                Some(descendants)
+            }
+        };
+
+        if let Some(descendants) = pending_descendants {
+            append_desktop_log(&format!(
+                "backend launcher exited with pending descendant cleanup; retaining pinned launcher handle: pid={pid}, has_job={}, tracked_descendants={}",
+                process_job.is_some(),
+                descendants.len()
+            ));
+            let pinned_root_handle = existing_pending
+                .as_ref()
+                .and_then(|pending| pending.pinned_root_handle.clone());
+            *pending_guard = Some(process_control::PendingDescendantCleanup {
+                launcher_handle: Some(child),
+                pinned_root_handle,
+                root_pid: pid,
+                root_created_at: root_created_at.or_else(|| {
+                    existing_pending
+                        .as_ref()
+                        .and_then(|pending| pending.root_created_at)
+                }),
+                process_job,
+                descendants,
+            });
+        } else {
+            drop(process_job);
+            drop(child);
+        }
+    }
+
     fn child_matches_pid_and_alive(&self, child_pid: u32) -> bool {
         let mut guard = match self.child.lock() {
             Ok(guard) => guard,
@@ -1481,16 +1581,22 @@ impl BackendState {
                 append_desktop_log(&format!(
                     "backend process exited, stop log rotator worker: pid={child_pid}, status={status}"
                 ));
-                // Drop the reaped handle right away. Keeping it would leave a `Child`
-                // whose `try_wait` returns `Some` instantly, and the restart flow would
-                // read that as "backend already stopped" while the PID may already have
-                // been recycled by an unrelated process.
+                // Drop the reaped handle right away (or transfer it into pending
+                // descendant cleanup on Windows when descendants remain). Keeping it in
+                // `self.child` would leave a `Child` whose `try_wait` returns `Some`
+                // instantly, and the restart flow would read that as "backend already
+                // stopped" while the PID may already have been recycled by an unrelated
+                // process.
                 #[cfg(target_os = "windows")]
                 {
-                    self.clear_shutdown_event_for_pid(child_pid);
-                    self.clear_process_job_for_pid(child_pid);
+                    if let Some(exited_child) = guard.take() {
+                        self.reap_exited_child_locked(exited_child);
+                    }
                 }
-                *guard = None;
+                #[cfg(not(target_os = "windows"))]
+                {
+                    *guard = None;
+                }
                 false
             }
             Err(error) => {
@@ -1852,10 +1958,99 @@ mod tests {
             .is_none());
     }
 
-    #[test]
     #[cfg(target_os = "windows")]
-    fn windows_already_exited_launcher_without_job_still_cleans_up_surviving_descendant() {
-        use crate::BackendState;
+    struct TestProcessHandleGuard {
+        pid: u32,
+        handle: windows_sys::Win32::Foundation::HANDLE,
+    }
+
+    #[cfg(target_os = "windows")]
+    impl TestProcessHandleGuard {
+        fn open_verified(identity: process_control::ProcessIdentity) -> Self {
+            use windows_sys::Win32::{
+                Foundation::{CloseHandle, FILETIME},
+                System::Threading::{
+                    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+                    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+                },
+            };
+
+            let expected_created_at = identity
+                .created_at
+                .expect("expected verified worker creation timestamp");
+            let handle = unsafe {
+                OpenProcess(
+                    PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                    0,
+                    identity.pid,
+                )
+            };
+            assert!(
+                !handle.is_null(),
+                "failed to open spawned worker handle for pid={}",
+                identity.pid
+            );
+            let mut creation = FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            };
+            let mut exit = creation;
+            let mut kernel = creation;
+            let mut user = creation;
+            let times_ok = unsafe {
+                GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user)
+            } != 0;
+            let actual_created_at =
+                (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+            if !times_ok || actual_created_at != expected_created_at {
+                unsafe { CloseHandle(handle) };
+                panic!(
+                    "worker handle identity mismatch for pid={}: expected={expected_created_at}, times_ok={times_ok}, actual={actual_created_at}",
+                    identity.pid
+                );
+            }
+            Self {
+                pid: identity.pid,
+                handle,
+            }
+        }
+
+        fn is_alive(&self) -> bool {
+            use windows_sys::Win32::{
+                Foundation::WAIT_TIMEOUT, System::Threading::WaitForSingleObject,
+            };
+            unsafe { WaitForSingleObject(self.handle, 0) == WAIT_TIMEOUT }
+        }
+
+        fn wait_for_exit(&self, timeout_ms: u32) -> bool {
+            use windows_sys::Win32::{
+                Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject,
+            };
+            unsafe { WaitForSingleObject(self.handle, timeout_ms) == WAIT_OBJECT_0 }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    impl Drop for TestProcessHandleGuard {
+        fn drop(&mut self) {
+            use windows_sys::Win32::{
+                Foundation::{CloseHandle, WAIT_OBJECT_0},
+                System::Threading::{TerminateProcess, WaitForSingleObject},
+            };
+            // Emergency test teardown strictly outside test assertions.
+            unsafe {
+                if WaitForSingleObject(self.handle, 0) != WAIT_OBJECT_0 {
+                    let _ = TerminateProcess(self.handle, 1);
+                    let _ = WaitForSingleObject(self.handle, 2_000);
+                }
+                CloseHandle(self.handle);
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn spawn_exited_no_job_launcher_with_live_workers(
+    ) -> (std::process::Child, Vec<TestProcessHandleGuard>) {
         use std::{
             os::windows::process::CommandExt,
             process::{Command, Stdio},
@@ -1874,18 +2069,54 @@ mod tests {
         let root_pid = launcher.id();
         let root_created_at = process_control::capture_child_creation_time(&launcher);
 
-        // Wait until launcher has exited while its ping.exe child is still running.
+        // Wait until launcher has exited while its ping.exe worker is alive and verified.
         let deadline = Instant::now() + Duration::from_secs(3);
+        let mut descendants = Vec::new();
         while Instant::now() < deadline {
-            if launcher.try_wait().ok().flatten().is_some() {
+            let exited = launcher.try_wait().ok().flatten().is_some();
+            descendants = process_control::capture_live_descendant_identities(
+                root_pid,
+                root_created_at,
+                true,
+                &[],
+                &|_| {},
+            )
+            .live;
+            if exited && !descendants.is_empty() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(
             launcher.try_wait().ok().flatten().is_some(),
-            "expected launcher to have exited before stop_backend_with_timeout"
+            "expected launcher to have exited before stop"
         );
+        assert!(
+            !descendants.is_empty(),
+            "expected spawned worker process to be alive after launcher exit"
+        );
+
+        let workers: Vec<TestProcessHandleGuard> = descendants
+            .into_iter()
+            .map(TestProcessHandleGuard::open_verified)
+            .collect();
+        for worker in &workers {
+            assert!(
+                worker.is_alive(),
+                "captured worker handle pid={} must be alive before stopping",
+                worker.pid
+            );
+        }
+        (launcher, workers)
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn windows_already_exited_launcher_without_job_still_cleans_up_surviving_descendant() {
+        use crate::BackendState;
+
+        let (launcher, workers) = spawn_exited_no_job_launcher_with_live_workers();
+        let root_pid = launcher.id();
 
         let state = BackendState::default();
         state.record_spawned_identity(root_pid);
@@ -1902,18 +2133,116 @@ mod tests {
             "cleanup state must be clear after fallback succeeds"
         );
 
-        // Confirm zero surviving verified descendants remain under root_pid.
-        let mut remaining = Vec::new();
-        let clean = process_control::cleanup_windows_descendants_after_exit(
-            root_pid,
-            root_created_at,
-            true,
-            None,
-            &mut remaining,
-            Duration::from_millis(100),
-            &|_| {},
+        // Wait on the exact worker handle(s) captured before stopping rather than re-running cleanup.
+        for worker in &workers {
+            assert!(
+                worker.wait_for_exit(500),
+                "worker pid={} must exit during the first stop_backend_with_timeout",
+                worker.pid
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn windows_log_worker_reap_of_no_job_launcher_preserves_descendant_cleanup() {
+        use crate::BackendState;
+
+        let (launcher, workers) = spawn_exited_no_job_launcher_with_live_workers();
+        let root_pid = launcher.id();
+        let event = process_control::WindowsShutdownEvent::create().expect("create shutdown event");
+
+        let state = BackendState::default();
+        state.record_spawned_identity(root_pid);
+        state.record_shutdown_event(root_pid, Some(event));
+        // Intentionally leave process_job as None to exercise the Job-Object-failure path.
+        *state.child.lock().expect("lock child") = Some(launcher);
+
+        assert!(
+            !state.child_matches_pid_and_alive(root_pid),
+            "log rotator observer must observe exited launcher and stop"
         );
-        assert!(clean && remaining.is_empty());
+        assert!(state.child.lock().expect("lock child").is_none());
+        assert!(state.shutdown_event.lock().expect("lock event").is_none());
+        assert!(
+            state.has_active_stop_or_pending_descendant_cleanup(),
+            "reaping an exited no-job launcher with live descendants must transfer ownership into pending cleanup"
+        );
+        for worker in &workers {
+            assert!(
+                worker.is_alive(),
+                "worker pid={} should still be alive before stop_backend_with_timeout runs",
+                worker.pid
+            );
+        }
+
+        let result = state.stop_backend_with_timeout(Duration::from_secs(2));
+        assert!(
+            result.is_ok(),
+            "subsequent stop must clean up pending descendants transferred by log worker: {result:?}"
+        );
+        assert!(
+            !state.has_active_stop_or_pending_descendant_cleanup(),
+            "pending cleanup state must clear after stop succeeds"
+        );
+        for worker in &workers {
+            assert!(
+                worker.wait_for_exit(500),
+                "worker pid={} must exit when stop_backend_with_timeout drains pending cleanup",
+                worker.pid
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn windows_live_child_pid_reap_of_no_job_launcher_preserves_descendant_cleanup() {
+        use crate::BackendState;
+
+        let (launcher, workers) = spawn_exited_no_job_launcher_with_live_workers();
+        let root_pid = launcher.id();
+        let event = process_control::WindowsShutdownEvent::create().expect("create shutdown event");
+
+        let state = BackendState::default();
+        state.record_spawned_identity(root_pid);
+        state.record_shutdown_event(root_pid, Some(event));
+        // Intentionally leave process_job as None to exercise the Job-Object-failure path.
+        *state.child.lock().expect("lock child") = Some(launcher);
+
+        let err = state
+            .live_child_pid()
+            .expect_err("readiness observer must report early launcher exit");
+        assert!(err.contains("exited before becoming reachable"));
+        assert!(state.child.lock().expect("lock child").is_none());
+        assert!(state.shutdown_event.lock().expect("lock event").is_none());
+        assert!(
+            state.has_active_stop_or_pending_descendant_cleanup(),
+            "live_child_pid reaping an exited no-job launcher with live descendants must transfer ownership into pending cleanup"
+        );
+        for worker in &workers {
+            assert!(
+                worker.is_alive(),
+                "worker pid={} should still be alive before stop_backend_with_timeout runs",
+                worker.pid
+            );
+        }
+
+        let result = state.stop_backend_with_timeout(Duration::from_secs(2));
+        assert!(
+            result.is_ok(),
+            "subsequent stop must clean up pending descendants transferred by live_child_pid: {result:?}"
+        );
+        assert!(
+            !state.has_active_stop_or_pending_descendant_cleanup(),
+            "pending cleanup state must clear after stop succeeds"
+        );
+        for worker in &workers {
+            assert!(
+                worker.wait_for_exit(500),
+                "worker pid={} must exit when stop_backend_with_timeout drains pending cleanup",
+                worker.pid
+            );
+        }
     }
 
     #[test]
