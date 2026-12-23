@@ -1,25 +1,28 @@
-!define ASTRBOT_BACKEND_CLEANUP_SCRIPT_UPDATER_STAGED "$INSTDIR\_up_\resources\kill-backend-processes.ps1"
-!define ASTRBOT_BACKEND_CLEANUP_SCRIPT_INSTALL_ROOT "$INSTDIR\kill-backend-processes.ps1"
+!define ASTRBOT_BACKEND_CLEANUP_SCRIPT_SOURCE "${__FILEDIR__}\kill-backend-processes.ps1"
+!define ASTRBOT_BACKEND_CLEANUP_SCRIPT_EXTRACTED "$PLUGINSDIR\kill-backend-processes.ps1"
 
 !macro NSIS_RUN_BACKEND_CLEANUP
   ; Ensure packaged backend processes do not keep install files locked.
+  ; Always extract the cleanup script bundled into this installer/uninstaller to
+  ; $PLUGINSDIR so in-place upgrades never run an older script left in $INSTDIR.
+  InitPluginsDir
+  ClearErrors
+  File "/oname=${ASTRBOT_BACKEND_CLEANUP_SCRIPT_EXTRACTED}" "${ASTRBOT_BACKEND_CLEANUP_SCRIPT_SOURCE}"
+  ${If} ${Errors}
+  ${OrIfNot} ${FileExists} "${ASTRBOT_BACKEND_CLEANUP_SCRIPT_EXTRACTED}"
+    DetailPrint "Backend process cleanup script extraction failed: ${ASTRBOT_BACKEND_CLEANUP_SCRIPT_EXTRACTED}"
+    Abort "Failed to extract AstrBot backend cleanup script. Please close AstrBot and retry."
+  ${EndIf}
+
   StrCpy $0 "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
   IfFileExists "$0" +2 0
     StrCpy $0 "powershell.exe"
-  ; Prefer the newly staged updater script under `_up_\resources` during upgrades
-  ; before falling back to the previously installed root-level cleanup script.
-  StrCpy $1 "${ASTRBOT_BACKEND_CLEANUP_SCRIPT_UPDATER_STAGED}"
-  IfFileExists "$1" +2 0
-    StrCpy $1 "${ASTRBOT_BACKEND_CLEANUP_SCRIPT_INSTALL_ROOT}"
-  ${If} ${FileExists} "$1"
-    nsExec::ExecToLog '"$0" -NoProfile -ExecutionPolicy Bypass -File "$1" -InstallDir "$INSTDIR"'
-    Pop $2
-    ${If} $2 != "0"
-      DetailPrint "Backend process cleanup failed with exit code $2."
-      Abort "Failed to stop running AstrBot backend processes (exit code $2). Please close AstrBot and retry."
-    ${EndIf}
-  ${Else}
-    DetailPrint "Skip backend process cleanup: script not found: $1"
+  StrCpy $1 "${ASTRBOT_BACKEND_CLEANUP_SCRIPT_EXTRACTED}"
+  nsExec::ExecToLog '"$0" -NoProfile -ExecutionPolicy Bypass -File "$1" -InstallDir "$INSTDIR"'
+  Pop $2
+  ${If} $2 != "0"
+    DetailPrint "Backend process cleanup failed with exit code $2."
+    Abort "Failed to stop running AstrBot backend processes (exit code $2). Please close AstrBot and retry."
   ${EndIf}
 !macroend
 

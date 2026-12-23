@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,6 +12,38 @@ const execFileAsync = promisify(execFile);
 const scriptPath = new URL('../../src-tauri/windows/kill-backend-processes.ps1', import.meta.url);
 const scriptFilePath = fileURLToPath(scriptPath);
 const hookPath = new URL('../../src-tauri/windows/nsis-installer-hooks.nsh', import.meta.url);
+const hookFilePath = fileURLToPath(hookPath);
+
+function resolveMakensisPath() {
+  const explicit = process.env.MAKENSIS?.trim();
+  if (explicit && existsSync(explicit)) return explicit;
+
+  const candidates = [
+    'C:\\Program Files (x86)\\NSIS\\makensis.exe',
+    'C:\\Program Files\\NSIS\\makensis.exe',
+  ];
+  if (process.env.LOCALAPPDATA) {
+    candidates.push(join(process.env.LOCALAPPDATA, 'tauri', 'NSIS', 'makensis.exe'));
+  }
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+
+  try {
+    const found = execFileSync('where.exe', ['makensis.exe'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0 && existsSync(line));
+    if (found) return found;
+  } catch {}
+  return null;
+}
+
+function toExtendedWinPath(pathValue) {
+  if (pathValue.startsWith('\\\\?\\')) return pathValue;
+  if (pathValue.startsWith('\\\\')) return `\\\\?\\UNC\\${pathValue.slice(2)}`;
+  return `\\\\?\\${pathValue}`;
+}
 
 function extractNsisMacroBody(source, macroName) {
   const lines = source.split('\n');
@@ -128,6 +161,7 @@ if (process.platform === 'win32') {
         join(installRoot, 'backend', 'python'),
         join(installRoot, '_up_', 'resources', 'backend', 'python'),
         join(installRoot, 'backend', 'nested'),
+        join(installRoot, 'portable'),
         join(installRoot, 'plugins', 'helper'),
         join(siblingRoot, 'backend', 'python'),
         join(outsideRoot, 'python'),
@@ -140,6 +174,8 @@ if (process.platform === 'win32') {
       const stagingPyExe = join(installRoot, '_up_', 'resources', 'backend', 'python', 'python.exe');
       const desktopExe = join(installRoot, 'astrbot-desktop-tauri.exe');
       const desktopAltExe = join(installRoot, 'astrbot.exe');
+      const nestedPortableDesktopExe = join(installRoot, 'portable', 'astrbot.exe');
+      const nestedPortableTauriExe = join(installRoot, 'portable', 'astrbot-desktop-tauri.exe');
       const outsidePyExe = join(outsideRoot, 'python', 'python.exe');
       const outsideDesktopExe = join(outsideRoot, 'astrbot.exe');
       const siblingPyExe = join(siblingRoot, 'backend', 'python', 'python.exe');
@@ -155,6 +191,7 @@ if (process.platform === 'win32') {
       await Promise.all(
         [
           pyExe, py3Exe, pywExe, stagingPyExe, desktopExe, desktopAltExe,
+          nestedPortableDesktopExe, nestedPortableTauriExe,
           outsidePyExe, outsideDesktopExe, siblingPyExe,
           directScript, fakeScript, stagingScript, nestedScript,
           pluginSameName, pluginMain, siblingScript, outsideScript,
@@ -170,7 +207,10 @@ if (process.platform === 'win32') {
         ['python.exe', pyExe, `"${pyExe}" -V "${directScript}"`, false, 'uppercase -V rejected'],
         ['python.exe', pyExe, `"${pyExe}" -VV "${directScript}"`, false, 'uppercase -VV rejected'],
         ['python.exe', pyExe, `"${pyExe}" -h "${directScript}"`, false, '-h help rejected'],
-        ['astrbot-desktop-tauri.exe', desktopExe, `"${desktopExe}"`, true, 'desktop shell binary'],
+        ['astrbot-desktop-tauri.exe', desktopExe, `"${desktopExe}"`, true, 'desktop shell binary at install root'],
+        ['astrbot.exe', desktopAltExe, `"${desktopAltExe}"`, true, 'astrbot.exe shell binary at install root'],
+        ['astrbot.exe', nestedPortableDesktopExe, `"${nestedPortableDesktopExe}"`, false, 'nested portable astrbot.exe rejected'],
+        ['astrbot-desktop-tauri.exe', nestedPortableTauriExe, `"${nestedPortableTauriExe}"`, false, 'nested portable astrbot-desktop-tauri.exe rejected'],
         ['python.exe', '', `"${pyExe}" "${directScript}"`, false, 'missing ExecutablePath rejected'],
         ['astrbot.exe', '', `"${desktopAltExe}"`, false, 'missing desktop ExecutablePath rejected'],
         ['python.exe', outsidePyExe, `"${pyExe}" "${directScript}"`, false, 'external exe with in-root cmd'],
@@ -321,6 +361,132 @@ if (process.platform === 'win32') {
       assert.match(output, /PASS:CANONICAL/);
     } finally {
       await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('windows cleanup script honors manifest-only entrypoints, exact root desktop binaries, and >260-char paths', async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), 'astrbot-cleanup-edge-test-'));
+    try {
+      // 1. Non-default manifest entrypoint must NOT also allow unlisted launch_backend.py.
+      const customRoot = join(tempRoot, 'manifest_custom');
+      const customBackend = join(customRoot, 'backend');
+      const customPyDir = join(customBackend, 'python');
+      await mkdir(customPyDir, { recursive: true });
+      const customPyExe = join(customPyDir, 'python.exe');
+      const customEntry = join(customBackend, 'custom_entry.py');
+      const unlistedDefault = join(customBackend, 'launch_backend.py');
+      await Promise.all([
+        writeFile(customPyExe, '', 'utf8'),
+        writeFile(customEntry, 'print("custom")\n', 'utf8'),
+        writeFile(unlistedDefault, 'print("default")\n', 'utf8'),
+        writeFile(join(customBackend, 'runtime-manifest.json'), JSON.stringify({ entrypoint: 'custom_entry.py' }), 'utf8'),
+      ]);
+
+      // 2. Manifest without entrypoint falls back to launch_backend.py.
+      const noEntryRoot = join(tempRoot, 'manifest_no_entry');
+      const noEntryBackend = join(noEntryRoot, 'backend');
+      await mkdir(noEntryBackend, { recursive: true });
+      const fallbackDefault = join(noEntryBackend, 'launch_backend.py');
+      await Promise.all([
+        writeFile(fallbackDefault, 'print("fallback")\n', 'utf8'),
+        writeFile(join(noEntryBackend, 'runtime-manifest.json'), JSON.stringify({ mode: 'packaged' }), 'utf8'),
+      ]);
+
+      // 3. Long path exceeding legacy MAX_PATH (260 chars).
+      const longSegments = ['long_root_a'.repeat(5), 'long_root_b'.repeat(5), 'long_root_c'.repeat(5), 'long_root_d'.repeat(5), 'AstrBot'];
+      const longInstallRoot = join(tempRoot, ...longSegments);
+      assert.ok(longInstallRoot.length > 260, `Expected longInstallRoot > 260 chars, got ${longInstallRoot.length}`);
+      const longBackend = join(longInstallRoot, 'backend');
+      const longPyDir = join(longBackend, 'python');
+      const longPortableDir = join(longInstallRoot, 'portable');
+      await Promise.all([
+        mkdir(toExtendedWinPath(longPyDir), { recursive: true }),
+        mkdir(toExtendedWinPath(longPortableDir), { recursive: true }),
+      ]);
+      const longPyExe = join(longPyDir, 'python.exe');
+      const longManifestEntry = join(longBackend, 'long_entry.py');
+      const longUnlistedDefault = join(longBackend, 'launch_backend.py');
+      const longRootDesktop = join(longInstallRoot, 'astrbot.exe');
+      const longPortableDesktop = join(longPortableDir, 'astrbot.exe');
+      await Promise.all([
+        writeFile(toExtendedWinPath(longPyExe), '', 'utf8'),
+        writeFile(toExtendedWinPath(longManifestEntry), 'print("long")\n', 'utf8'),
+        writeFile(toExtendedWinPath(longUnlistedDefault), 'print("long-default")\n', 'utf8'),
+        writeFile(toExtendedWinPath(join(longBackend, 'runtime-manifest.json')), JSON.stringify({ entrypoint: 'long_entry.py' }), 'utf8'),
+        writeFile(toExtendedWinPath(longRootDesktop), '', 'utf8'),
+        writeFile(toExtendedWinPath(longPortableDesktop), '', 'utf8'),
+      ]);
+
+      const payload = {
+        customRoot,
+        customPyExe,
+        customEntry,
+        unlistedDefault,
+        noEntryRoot,
+        fallbackDefault,
+        longInstallRoot,
+        longPyExe,
+        longManifestEntry,
+        longUnlistedDefault,
+        longRootDesktop,
+        longPortableDesktop,
+      };
+      const escapedScript = scriptFilePath.replace(/'/g, "''");
+      const psCommand = `
+        . '${escapedScript}'
+        $p = [Console]::In.ReadToEnd() | ConvertFrom-Json
+
+        # A. Manifest with custom entrypoint excludes unlisted launch_backend.py.
+        $cRoot = Resolve-CanonicalPath -PathValue $p.customRoot
+        $cRootSep = Get-PathPrefixWithSeparator -NormalizedPath $cRoot
+        $cAllowed = @(Get-AllowedBackendScriptPaths -installRoot $cRoot)
+        $cEntryCanon = Resolve-CanonicalPath -PathValue $p.customEntry
+        $cDefaultCanon = Resolve-CanonicalPath -PathValue $p.unlistedDefault
+        if ($cAllowed -notcontains $cEntryCanon) { throw 'custom manifest entrypoint missing from allowlist' }
+        if ($cAllowed -contains $cDefaultCanon) { throw 'unlisted launch_backend.py must not be allowed when manifest declares another entrypoint' }
+        if (-not (Test-IsTargetBackendProcess -ProcessName 'python.exe' -ExecutablePath $p.customPyExe -CommandLine ('"' + $p.customPyExe + '" "' + $p.customEntry + '"') -installRoot $cRoot -installRootWithSep $cRootSep -AllowedScriptPaths $cAllowed)) { throw 'declared custom entrypoint should match' }
+        if (Test-IsTargetBackendProcess -ProcessName 'python.exe' -ExecutablePath $p.customPyExe -CommandLine ('"' + $p.customPyExe + '" "' + $p.unlistedDefault + '"') -installRoot $cRoot -installRootWithSep $cRootSep -AllowedScriptPaths $cAllowed) { throw 'unlisted launch_backend.py must not match' }
+
+        # B. Manifest without entrypoint falls back to launch_backend.py.
+        $nRoot = Resolve-CanonicalPath -PathValue $p.noEntryRoot
+        $nAllowed = @(Get-AllowedBackendScriptPaths -installRoot $nRoot)
+        $nDefaultCanon = Resolve-CanonicalPath -PathValue $p.fallbackDefault
+        if ($nAllowed -notcontains $nDefaultCanon) { throw 'launch_backend.py should be allowed when manifest omits entrypoint' }
+
+        # C. Long paths (>260 chars) normalize, canonicalize, read manifest, and match cleanly.
+        $longDotDot = $p.longInstallRoot + '\\backend\\sub\\..\\long_entry.py'
+        $normLong = ConvertTo-NormalizedPath -PathValue ('\\\\?\\' + $longDotDot)
+        if ($normLong -ine $p.longManifestEntry) { throw "long path normalization mismatch: $normLong" }
+        $lRoot = Resolve-CanonicalPath -PathValue $p.longInstallRoot
+        if ([string]::IsNullOrWhiteSpace($lRoot) -or $lRoot.Length -le 260) { throw "long install root failed canonicalization: $lRoot" }
+        $lRootSep = Get-PathPrefixWithSeparator -NormalizedPath $lRoot
+        $lAllowed = @(Get-AllowedBackendScriptPaths -installRoot $lRoot)
+        $lEntryCanon = Resolve-CanonicalPath -PathValue ('\\\\?\\' + $p.longManifestEntry)
+        if ($lAllowed -notcontains $lEntryCanon) { throw 'long manifest entrypoint missing from allowlist' }
+        if ($lAllowed.Count -ne 1) { throw "unexpected long allowlist entries: $($lAllowed -join ', ')" }
+        if (-not (Test-IsTargetBackendProcess -ProcessName 'python.exe' -ExecutablePath $p.longPyExe -CommandLine ('"' + $p.longPyExe + '" "' + $p.longManifestEntry + '"') -installRoot $lRoot -installRootWithSep $lRootSep -AllowedScriptPaths $lAllowed)) { throw 'long-path backend should match' }
+        if (Test-IsTargetBackendProcess -ProcessName 'python.exe' -ExecutablePath $p.longPyExe -CommandLine ('"' + $p.longPyExe + '" "' + $p.longUnlistedDefault + '"') -installRoot $lRoot -installRootWithSep $lRootSep -AllowedScriptPaths $lAllowed) { throw 'long-path unlisted launch_backend.py must not match' }
+        if (-not (Test-IsTargetBackendProcess -ProcessName 'astrbot.exe' -ExecutablePath $p.longRootDesktop -CommandLine ('"' + $p.longRootDesktop + '"') -installRoot $lRoot -installRootWithSep $lRootSep -AllowedScriptPaths $lAllowed)) { throw 'long-path root desktop shell should match' }
+        if (Test-IsTargetBackendProcess -ProcessName 'astrbot.exe' -ExecutablePath $p.longPortableDesktop -CommandLine ('"' + $p.longPortableDesktop + '"') -installRoot $lRoot -installRootWithSep $lRootSep -AllowedScriptPaths $lAllowed) { throw 'long-path nested portable desktop shell must be rejected' }
+
+        # D. Stubbed canonical paths: C:\\AstrBot\\astrbot.exe matches while C:\\AstrBot\\portable\\astrbot.exe is rejected.
+        $origResolve = ${'${function:Resolve-CanonicalPath}'}
+        try {
+          function Resolve-CanonicalPath { param([string]$PathValue) return (ConvertTo-NormalizedPath -PathValue $PathValue) }
+          if (-not (Test-IsTargetBackendProcess -ProcessName 'astrbot.exe' -ExecutablePath 'C:\\AstrBot\\astrbot.exe' -CommandLine '"C:\\AstrBot\\astrbot.exe"' -installRoot 'C:\\AstrBot' -installRootWithSep 'C:\\AstrBot\\' -AllowedScriptPaths @())) { throw 'stubbed root astrbot.exe should match' }
+          if (Test-IsTargetBackendProcess -ProcessName 'astrbot.exe' -ExecutablePath 'C:\\AstrBot\\portable\\astrbot.exe' -CommandLine '"C:\\AstrBot\\portable\\astrbot.exe"' -installRoot 'C:\\AstrBot' -installRootWithSep 'C:\\AstrBot\\' -AllowedScriptPaths @()) { throw 'stubbed nested portable astrbot.exe must be rejected' }
+        } finally {
+          Set-Item -Path function:Resolve-CanonicalPath -Value $origResolve
+        }
+        Write-Output 'PASS:EDGES'
+      `;
+      const output = execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psCommand], {
+        encoding: 'utf8',
+        input: JSON.stringify(payload),
+      });
+      assert.match(output, /PASS:EDGES/);
+    } finally {
+      await rm(toExtendedWinPath(tempRoot), { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 
@@ -476,20 +642,141 @@ if (process.platform === 'win32') {
       await rm(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
+
+  test('compiled NSIS installer extracts incoming cleanup script to $PLUGINSDIR during in-place upgrade without running old root marker', async (t) => {
+    const makensisPath = resolveMakensisPath();
+    if (!makensisPath) {
+      if (process.env.CI) {
+        assert.fail('makensis.exe must be installed in Windows CI to verify NSIS upgrade hook behavior');
+      }
+      t.skip('makensis.exe not available locally');
+      return;
+    }
+
+    const tempRoot = await mkdtemp(join(tmpdir(), 'astrbot-nsis-upgrade-test-'));
+    const children = [];
+    const spawnChild = (exePath, args) => {
+      const child = spawn(exePath, args, { stdio: 'ignore', windowsHide: true });
+      assert.ok(child.pid, `expected spawned test process (${exePath}) to have a PID`);
+      children.push(child);
+      return child;
+    };
+
+    try {
+      const buildDir = join(tempRoot, 'nsis-build');
+      const installRoot = join(tempRoot, 'installed-app');
+      const backendPyDir = join(installRoot, 'backend', 'python');
+      const pluginDir = join(installRoot, 'plugins');
+      await Promise.all([
+        mkdir(buildDir, { recursive: true }),
+        mkdir(backendPyDir, { recursive: true }),
+        mkdir(pluginDir, { recursive: true }),
+      ]);
+
+      const markerFlagPath = join(installRoot, 'old-root-marker-ran.txt');
+      const oldRootScriptPath = join(installRoot, 'kill-backend-processes.ps1');
+      const fakePyExe = join(backendPyDir, 'python.exe');
+      const backendScript = join(installRoot, 'backend', 'launch_backend.py');
+      const pluginScript = join(pluginDir, 'helper.py');
+      const incomingPayload = join(buildDir, 'incoming-payload.txt');
+      const nsiScript = join(buildDir, 'upgrade-test.nsi');
+      const installerExe = join(buildDir, 'upgrade-test-setup.exe');
+
+      await Promise.all([
+        // Marker script simulating an older installed script at $INSTDIR with no _up_\resources staging dir.
+        writeFile(
+          oldRootScriptPath,
+          `param([string]$InstallDir)\nSet-Content -LiteralPath '${markerFlagPath.replace(/'/g, "''")}' -Value 'OLD_SCRIPT_RAN' -Encoding ASCII\nexit 99\n`,
+          'utf8'
+        ),
+        copyFile(process.execPath, fakePyExe),
+        writeFile(backendScript, 'setInterval(() => {}, 10000);\n', 'utf8'),
+        writeFile(pluginScript, 'setInterval(() => {}, 10000);\n', 'utf8'),
+        writeFile(incomingPayload, 'upgraded-ok\n', 'utf8'),
+      ]);
+
+      assert.equal(existsSync(join(installRoot, '_up_')), false, 'precondition: no _up_ staging directory');
+
+      const nsiSource = [
+        'Unicode true',
+        'RequestExecutionLevel user',
+        'SilentInstall silent',
+        'SilentUnInstall silent',
+        '!include "LogicLib.nsh"',
+        '!define PRODUCTNAME "AstrBotUpgradeTest"',
+        '!define MAINBINARYNAME "astrbot"',
+        `!include "${hookFilePath}"`,
+        'Name "AstrBotUpgradeTest"',
+        `OutFile "${installerExe}"`,
+        `InstallDir "${installRoot}"`,
+        'Var DeleteAppDataCheckboxState',
+        'Var UpdateMode',
+        '',
+        'Section Install',
+        '  SetOutPath "$INSTDIR"',
+        '  !insertmacro NSIS_HOOK_PREINSTALL',
+        `  File "/oname=installed-marker.txt" "${incomingPayload}"`,
+        '  WriteUninstaller "$INSTDIR\\uninstall.exe"',
+        'SectionEnd',
+        '',
+        'Section Uninstall',
+        '  !insertmacro NSIS_HOOK_PREUNINSTALL',
+        '  Delete "$INSTDIR\\installed-marker.txt"',
+        'SectionEnd',
+        '',
+      ].join('\r\n');
+      await writeFile(nsiScript, nsiSource, 'utf8');
+
+      execFileSync(makensisPath, ['/V2', nsiScript], { encoding: 'utf8' });
+      assert.equal(existsSync(installerExe), true, 'expected compiled NSIS installer');
+
+      // 1. In-place upgrade: PREINSTALL runs before resources are extracted; old root marker must never execute.
+      const upgradeBackendChild = spawnChild(fakePyExe, [backendScript]);
+      const pluginChild = spawnChild(fakePyExe, [pluginScript]);
+
+      await execFileAsync(installerExe, ['/S'], { encoding: 'utf8' });
+
+      assert.equal(existsSync(markerFlagPath), false, 'old root marker script must never run during in-place upgrade');
+      assert.equal(await readFile(join(installRoot, 'installed-marker.txt'), 'utf8'), 'upgraded-ok\n');
+      assert.throws(() => process.kill(upgradeBackendChild.pid, 0), 'embedded incoming cleanup script must stop packaged backend');
+      assert.doesNotThrow(() => process.kill(pluginChild.pid, 0), 'embedded incoming cleanup script must leave unrelated plugin python running');
+
+      // 2. Uninstall: PREUNINSTALL also uses embedded $PLUGINSDIR copy rather than old root marker script.
+      const uninstallBackendChild = spawnChild(fakePyExe, [backendScript]);
+      await execFileAsync(join(installRoot, 'uninstall.exe'), ['/S', `_?=${installRoot}`], { encoding: 'utf8' });
+
+      assert.equal(existsSync(markerFlagPath), false, 'old root marker script must never run during uninstall');
+      assert.equal(existsSync(join(installRoot, 'installed-marker.txt')), false, 'uninstaller should remove installed payload');
+      assert.throws(() => process.kill(uninstallBackendChild.pid, 0), 'embedded uninstaller cleanup script must stop packaged backend');
+      assert.doesNotThrow(() => process.kill(pluginChild.pid, 0), 'embedded uninstaller cleanup script must leave unrelated plugin python running');
+    } finally {
+      await Promise.all(
+        children.map((child) => {
+          if (!child || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+          return new Promise((resolve) => {
+            child.once('close', resolve);
+            try { child.kill('SIGKILL'); } catch { resolve(); }
+          });
+        })
+      );
+      await rm(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
 }
 
-test('nsis installer hook prefers updater-staged cleanup script before install-root fallback and aborts on failure', async () => {
+test('nsis installer hook embeds incoming cleanup script into $PLUGINSDIR and aborts on extraction or cleanup failure', async () => {
   const source = await readFile(hookPath, 'utf8');
   const bodyText = extractNsisMacroBody(source, 'NSIS_RUN_BACKEND_CLEANUP').join('\n');
-  const stagedIdx = bodyText.search(/StrCpy\s+\$1\s+"\$\{ASTRBOT_BACKEND_CLEANUP_SCRIPT_UPDATER_STAGED\}"/);
-  const fileExistsIdx = bodyText.search(/IfFileExists\s+"\$1"\s+\+2\s+0/);
-  const fallbackIdx = bodyText.search(/StrCpy\s+\$1\s+"\$\{ASTRBOT_BACKEND_CLEANUP_SCRIPT_INSTALL_ROOT\}"/);
+  const initIdx = bodyText.search(/\bInitPluginsDir\b/);
+  const extractIdx = bodyText.search(/File\s+"\/oname=\$\{ASTRBOT_BACKEND_CLEANUP_SCRIPT_EXTRACTED\}"\s+"\$\{ASTRBOT_BACKEND_CLEANUP_SCRIPT_SOURCE\}"/);
+  const execIdx = bodyText.search(/nsExec::ExecToLog/);
 
-  assert.equal(getNsisDefineValue(source, 'ASTRBOT_BACKEND_CLEANUP_SCRIPT_UPDATER_STAGED'), '$INSTDIR\\_up_\\resources\\kill-backend-processes.ps1');
-  assert.equal(getNsisDefineValue(source, 'ASTRBOT_BACKEND_CLEANUP_SCRIPT_INSTALL_ROOT'), '$INSTDIR\\kill-backend-processes.ps1');
-  assert.ok(stagedIdx !== -1 && fileExistsIdx !== -1 && fallbackIdx !== -1);
-  assert.ok(stagedIdx < fileExistsIdx && fileExistsIdx < fallbackIdx);
-  assert.match(bodyText, /nsExec::ExecToLog/);
+  assert.equal(getNsisDefineValue(source, 'ASTRBOT_BACKEND_CLEANUP_SCRIPT_SOURCE'), '${__FILEDIR__}\\kill-backend-processes.ps1');
+  assert.equal(getNsisDefineValue(source, 'ASTRBOT_BACKEND_CLEANUP_SCRIPT_EXTRACTED'), '$PLUGINSDIR\\kill-backend-processes.ps1');
+  assert.ok(initIdx !== -1 && extractIdx !== -1 && execIdx !== -1);
+  assert.ok(initIdx < extractIdx && extractIdx < execIdx);
+  assert.doesNotMatch(bodyText, /\$INSTDIR\\(?:_up_\\resources\\)?kill-backend-processes\.ps1/i);
+  assert.match(bodyText, /\$\{If\}\s+\$\{Errors\}/);
   assert.match(bodyText, /Pop\s+\$2/);
   assert.match(bodyText, /\$\{If\}\s+\$2\s+!=\s+"0"/);
   assert.match(bodyText, /\bAbort\b/);

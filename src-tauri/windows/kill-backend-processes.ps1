@@ -10,8 +10,11 @@ if (-not ('AstrBotCleanupNative' -as [type])) {
     try {
         Add-Type -TypeDefinition @"
 using System;
+using System.Collections.Generic;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 public sealed class AstrBotPinnedProcessOpenResult {
     public IntPtr Handle;
@@ -23,6 +26,9 @@ public static class AstrBotCleanupNative {
     private const uint FILE_SHARE_ALL = 0x00000007;
     private const uint OPEN_EXISTING = 3;
     private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+    private const uint GENERIC_READ = 0x80000000;
+    private const uint INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF;
+    private const uint FILE_ATTRIBUTE_DIRECTORY = 0x10;
     private const uint VOLUME_NAME_DOS = 0x0;
     private const uint PROCESS_TERMINATE = 0x0001;
     private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
@@ -38,6 +44,9 @@ public static class AstrBotCleanupNative {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode,
         IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFileAttributesW(string lpFileName);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern uint GetFinalPathNameByHandleW(IntPtr hFile, StringBuilder lpszFilePath, uint cchFilePath, uint dwFlags);
@@ -86,14 +95,88 @@ public static class AstrBotCleanupNative {
         }
     }
 
-    public static string GetFinalPathName(string path) {
+    public static string NormalizeAbsolutePath(string path) {
         if (string.IsNullOrWhiteSpace(path)) return null;
-        string openPath = path;
-        if (openPath.Length >= 248 && !openPath.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase)) {
-            openPath = openPath.StartsWith(@"\\", StringComparison.Ordinal)
-                ? @"\\?\UNC\" + openPath.Substring(2)
-                : @"\\?\" + openPath;
+        string candidate = path.Trim();
+        if (candidate.IndexOf('\0') >= 0) return null;
+
+        if (candidate.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) {
+            candidate = @"\\" + candidate.Substring(8);
+        } else if (candidate.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase)) {
+            candidate = candidate.Substring(4);
         }
+
+        candidate = candidate.Replace('/', '\\');
+
+        bool isUnc = false;
+        string root;
+        string remainder;
+        if (candidate.StartsWith(@"\\", StringComparison.Ordinal)) {
+            isUnc = true;
+            string[] uncParts = candidate.Substring(2).Split(new char[] { '\\' }, StringSplitOptions.RemoveEmptyEntries);
+            if (uncParts.Length < 2) return null;
+            if (uncParts[0] == "." || uncParts[0] == ".." || uncParts[0] == "?" || uncParts[1] == "." || uncParts[1] == "..") return null;
+            root = @"\\" + uncParts[0] + @"\" + uncParts[1];
+            remainder = uncParts.Length > 2 ? string.Join(@"\", uncParts, 2, uncParts.Length - 2) : string.Empty;
+        } else if (candidate.Length >= 3 && char.IsLetter(candidate[0]) && candidate[1] == ':' && candidate[2] == '\\') {
+            root = candidate.Substring(0, 3);
+            remainder = candidate.Substring(3);
+        } else {
+            return null;
+        }
+
+        List<string> segments = new List<string>();
+        foreach (string rawSegment in remainder.Split('\\')) {
+            if (string.IsNullOrEmpty(rawSegment) || rawSegment == ".") continue;
+            if (rawSegment == "..") {
+                if (segments.Count > 0) segments.RemoveAt(segments.Count - 1);
+                continue;
+            }
+            segments.Add(rawSegment);
+        }
+
+        if (segments.Count == 0) return root;
+        return isUnc ? (root + @"\" + string.Join(@"\", segments)) : (root + string.Join(@"\", segments));
+    }
+
+    private static string ToExtendedPath(string path) {
+        string normalized = NormalizeAbsolutePath(path);
+        if (string.IsNullOrWhiteSpace(normalized)) return null;
+        if (normalized.StartsWith(@"\\", StringComparison.Ordinal)) {
+            return @"\\?\UNC\" + normalized.Substring(2);
+        }
+        return @"\\?\" + normalized;
+    }
+
+    public static bool DirectoryExists(string path) {
+        string ext = ToExtendedPath(path);
+        if (string.IsNullOrWhiteSpace(ext)) return false;
+        uint attrs = GetFileAttributesW(ext);
+        return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    }
+
+    public static bool FileExists(string path) {
+        string ext = ToExtendedPath(path);
+        if (string.IsNullOrWhiteSpace(ext)) return false;
+        uint attrs = GetFileAttributesW(ext);
+        return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    }
+
+    public static string ReadAllTextUtf8(string path) {
+        string ext = ToExtendedPath(path);
+        if (string.IsNullOrWhiteSpace(ext)) return null;
+        IntPtr handle = CreateFileW(ext, GENERIC_READ, FILE_SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+        if (handle == IntPtr.Zero || handle == new IntPtr(-1)) return null;
+        using (SafeFileHandle safeHandle = new SafeFileHandle(handle, true))
+        using (FileStream stream = new FileStream(safeHandle, FileAccess.Read))
+        using (StreamReader reader = new StreamReader(stream, Encoding.UTF8, true)) {
+            return reader.ReadToEnd();
+        }
+    }
+
+    public static string GetFinalPathName(string path) {
+        string openPath = ToExtendedPath(path);
+        if (string.IsNullOrWhiteSpace(openPath)) return null;
         IntPtr handle = CreateFileW(openPath, 0, FILE_SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, IntPtr.Zero);
         if (handle == IntPtr.Zero || handle == new IntPtr(-1)) return null;
         try {
@@ -194,11 +277,17 @@ function ConvertTo-NormalizedPath {
 
     try {
         $pathToResolve = $candidate
-        if ($AllowRelative -and -not $isAbsolute -and -not ($candidate -match '^[a-zA-Z]:')) {
-            $cwd = try { (Get-Location -PSProvider FileSystem -ErrorAction Stop).ProviderPath } catch { [System.IO.Directory]::GetCurrentDirectory() }
-            if (-not [string]::IsNullOrWhiteSpace($cwd)) {
-                $pathToResolve = [System.IO.Path]::Combine($cwd, $candidate)
+        if ($AllowRelative -and -not $isAbsolute) {
+            if ($candidate -match '^[a-zA-Z]:') {
+                $pathToResolve = [System.IO.Path]::GetFullPath($candidate)
+            } else {
+                $cwd = try { (Get-Location -PSProvider FileSystem -ErrorAction Stop).ProviderPath } catch { [System.IO.Directory]::GetCurrentDirectory() }
+                if ([string]::IsNullOrWhiteSpace($cwd)) { return $null }
+                $pathToResolve = $cwd.TrimEnd('\', '/') + '\' + $candidate
             }
+        }
+        if ('AstrBotCleanupNative' -as [type]) {
+            return [AstrBotCleanupNative]::NormalizeAbsolutePath($pathToResolve)
         }
         $fullPath = [System.IO.Path]::GetFullPath($pathToResolve)
         $pathRoot = [System.IO.Path]::GetPathRoot($fullPath)
@@ -324,12 +413,8 @@ function Resolve-CanonicalRelativeFileUnderBase {
     }
     $canonicalBaseSep = Get-PathPrefixWithSeparator -NormalizedPath $canonicalBase
 
-    try {
-        $candidate = [System.IO.Path]::Combine($canonicalBase, ($segments -join '\'))
-    } catch {
-        return $null
-    }
-    if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $null }
+    $candidate = $canonicalBaseSep + ($segments -join '\')
+    if (-not ('AstrBotCleanupNative' -as [type]) -or -not [AstrBotCleanupNative]::FileExists($candidate)) { return $null }
 
     $canonicalCandidate = Resolve-CanonicalPath -PathValue $candidate
     if ([string]::IsNullOrWhiteSpace($canonicalCandidate)) { return $null }
@@ -354,8 +439,8 @@ function Get-AllowedBackendScriptPaths {
     $canonicalRootSep = Get-PathPrefixWithSeparator -NormalizedPath $canonicalRoot
 
     $backendDirs = @(
-        [System.IO.Path]::Combine($canonicalRoot, "backend"),
-        [System.IO.Path]::Combine($canonicalRoot, "_up_\resources\backend")
+        ($canonicalRootSep + "backend"),
+        ($canonicalRootSep + "_up_\resources\backend")
     )
 
     foreach ($backendDir in $backendDirs) {
@@ -364,22 +449,60 @@ function Get-AllowedBackendScriptPaths {
             continue
         }
 
-        & $addAllowed (Resolve-CanonicalRelativeFileUnderBase -BaseDir $canonicalBackendDir -RelativePath "launch_backend.py" -InstallRoot $canonicalRoot)
-
+        $hasDeclaredEntrypoint = $false
         $manifestPath = Resolve-CanonicalRelativeFileUnderBase -BaseDir $canonicalBackendDir -RelativePath "runtime-manifest.json" -InstallRoot $canonicalRoot
         if (-not [string]::IsNullOrWhiteSpace($manifestPath)) {
             try {
-                $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
-                if ($null -ne $manifest -and ($manifest.PSObject.Properties.Name -contains 'entrypoint') -and ($manifest.entrypoint -is [string])) {
-                    & $addAllowed (Resolve-CanonicalRelativeFileUnderBase -BaseDir $canonicalBackendDir -RelativePath $manifest.entrypoint -InstallRoot $canonicalRoot)
+                $manifestRaw = [AstrBotCleanupNative]::ReadAllTextUtf8($manifestPath)
+                $manifest = if ($null -ne $manifestRaw) { $manifestRaw | ConvertFrom-Json } else { $null }
+                if ($null -ne $manifest -and ($manifest.PSObject.Properties.Name -contains 'entrypoint') -and ($null -ne $manifest.entrypoint)) {
+                    $hasDeclaredEntrypoint = $true
+                    if ($manifest.entrypoint -is [string]) {
+                        & $addAllowed (Resolve-CanonicalRelativeFileUnderBase -BaseDir $canonicalBackendDir -RelativePath $manifest.entrypoint -InstallRoot $canonicalRoot)
+                    }
                 }
             } catch {
-                # Ignore malformed runtime-manifest.json; keep verified default packaged path.
+                # Ignore malformed runtime-manifest.json and fall back to the default packaged path.
             }
+        }
+
+        if (-not $hasDeclaredEntrypoint) {
+            & $addAllowed (Resolve-CanonicalRelativeFileUnderBase -BaseDir $canonicalBackendDir -RelativePath "launch_backend.py" -InstallRoot $canonicalRoot)
         }
     }
 
     return $allowed.ToArray()
+}
+
+function Test-IsAllowedDesktopExecutable {
+    param(
+        [string]$ProcessName,
+        [string]$ExecutablePath,
+        [string]$installRoot = $script:installRoot
+    )
+
+    if ([string]::IsNullOrWhiteSpace($ProcessName) -or [string]::IsNullOrWhiteSpace($ExecutablePath) -or [string]::IsNullOrWhiteSpace($installRoot)) {
+        return $false
+    }
+
+    $lowerName = $ProcessName.ToLowerInvariant()
+    if ($desktopProcessNames -notcontains $lowerName) {
+        return $false
+    }
+
+    $canonicalInstallRoot = Resolve-CanonicalPath -PathValue $installRoot
+    $canonicalExe = Resolve-CanonicalPath -PathValue $ExecutablePath
+    if ([string]::IsNullOrWhiteSpace($canonicalInstallRoot) -or [string]::IsNullOrWhiteSpace($canonicalExe)) {
+        return $false
+    }
+
+    $canonicalRootSep = Get-PathPrefixWithSeparator -NormalizedPath $canonicalInstallRoot
+    foreach ($shellName in $desktopProcessNames) {
+        if ($canonicalExe -ieq ($canonicalRootSep + $shellName)) {
+            return $true
+        }
+    }
+    return $false
 }
 
 function Test-IsTargetBackendProcess {
@@ -401,11 +524,16 @@ function Test-IsTargetBackendProcess {
     $isPython = $pythonProcessNames -contains $lowerName
     if (-not $isDesktopShell -and -not $isPython) { return $false }
 
+    # For the desktop shell, require the canonical image to match one of the exact
+    # install-root shell binaries so nested portable copies under $installRoot are never stopped.
+    if ($isDesktopShell) {
+        return (Test-IsAllowedDesktopExecutable -ProcessName $ProcessName -ExecutablePath $ExecutablePath -installRoot $installRoot)
+    }
+
     # Require a verified OS ExecutablePath canonically under the install root; never trust argv[0].
     if (-not (Test-IsUnderInstallRoot -PathValue $ExecutablePath -installRoot $installRoot -installRootWithSep $installRootWithSep)) {
         return $false
     }
-    if ($isDesktopShell) { return $true }
 
     # For packaged Python processes, strictly require an absolute canonical script path
     # matching an allowlisted packaged entrypoint inside the install root.
@@ -616,7 +744,7 @@ function Invoke-BackendCleanup {
     $installRootRaw = ConvertTo-NormalizedPath -PathValue $InstallDir -AllowRelative
     if ([string]::IsNullOrWhiteSpace($installRootRaw)) { & $setExitCode 0; return }
 
-    if (-not (Test-Path -LiteralPath $installRootRaw -PathType Container)) {
+    if (-not [AstrBotCleanupNative]::DirectoryExists($installRootRaw)) {
         Write-Output "[astrbot-installer] install root: $installRootRaw"
         & $setExitCode 0
         return
