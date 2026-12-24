@@ -188,6 +188,10 @@ impl BackendState {
         if has_child || self.restart_stop_pid.load(Ordering::Acquire) != 0 {
             return Ok(true);
         }
+        #[cfg(target_os = "windows")]
+        if self.has_active_stop_or_pending_descendant_cleanup() {
+            return Ok(true);
+        }
 
         // Reaping an exited child must not change who manages its replacement.
         self.last_spawned_identity
@@ -416,6 +420,9 @@ impl BackendState {
                 ));
                 false
             });
+        #[cfg(target_os = "windows")]
+        let has_managed_child =
+            has_managed_child || self.has_active_stop_or_pending_descendant_cleanup();
         let can_manage = has_managed_child || self.resolve_launch_plan(app).is_ok();
         BackendBridgeState {
             running: self.ping_backend(backend::runtime::bridge_backend_ping_timeout_ms(
