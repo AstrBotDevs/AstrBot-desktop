@@ -92,3 +92,43 @@ jobs:
           fi
 
           python3 -m unittest discover -s scripts/ci -p 'test_*.py'
+
+  windows-cleanup-script:
+    name: Windows cleanup script behavior
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6.0.2
+
+      - name: Setup Node
+        uses: ./.github/actions/setup-toolchains
+        with:
+          node-version: '20'
+          setup-python: 'false'
+
+      - name: Setup NSIS
+        shell: pwsh
+        run: |
+          if (Get-Command makensis.exe -ErrorAction SilentlyContinue) {
+            makensis.exe /VERSION
+            exit 0
+          }
+          if (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe") {
+            "C:\Program Files (x86)\NSIS" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            & "C:\Program Files (x86)\NSIS\makensis.exe" /VERSION
+            exit 0
+          }
+          $nsisZip = Join-Path $env:RUNNER_TEMP "nsis-3.11.zip"
+          $nsisRoot = Join-Path $env:RUNNER_TEMP "nsis"
+          Invoke-WebRequest -Uri "https://github.com/tauri-apps/binary-releases/releases/download/nsis-3.11/nsis-3.11.zip" -OutFile $nsisZip
+          $hash = (Get-FileHash -Algorithm SHA1 -Path $nsisZip).Hash
+          if ($hash -ine "EF7FF767E5CBD9EDD22ADD3A32C9B8F4500BB10D") {
+            throw "Unexpected NSIS 3.11 archive SHA1: $hash"
+          }
+          Expand-Archive -Path $nsisZip -DestinationPath $nsisRoot -Force
+          $nsisDir = Join-Path $nsisRoot "nsis-3.11"
+          $nsisDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & (Join-Path $nsisDir "makensis.exe") /VERSION
+
+      - name: Run Windows cleanup script behavior tests
+        run: node --test scripts/ci/windows-installer-cleanup-script.test.mjs
