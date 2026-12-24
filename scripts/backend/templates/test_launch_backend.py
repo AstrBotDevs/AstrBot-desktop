@@ -64,6 +64,7 @@ class StartupHeartbeatTests(unittest.TestCase):
     def test_windows_ssl_context_patch_preserves_client_auth_defaults(self) -> None:
         sentinel_context = mock.Mock(spec=ssl.SSLContext)
         original_create_default_context = mock.Mock(return_value=sentinel_context)
+        fake_certifi = mock.Mock()
 
         with mock.patch.object(launch_backend.sys, "platform", "win32"):
             with mock.patch.object(
@@ -71,10 +72,11 @@ class StartupHeartbeatTests(unittest.TestCase):
                 "create_default_context",
                 original_create_default_context,
             ):
-                launch_backend.configure_windows_safe_default_ssl_context()
-                patched_context = launch_backend.ssl.create_default_context(
-                    ssl.Purpose.CLIENT_AUTH
-                )
+                with mock.patch.dict("sys.modules", {"certifi": fake_certifi}):
+                    launch_backend.configure_windows_safe_default_ssl_context()
+                    patched_context = launch_backend.ssl.create_default_context(
+                        ssl.Purpose.CLIENT_AUTH
+                    )
 
         self.assertIs(patched_context, sentinel_context)
         original_create_default_context.assert_called_once_with(
@@ -83,6 +85,7 @@ class StartupHeartbeatTests(unittest.TestCase):
             capath=None,
             cadata=None,
         )
+        fake_certifi.where.assert_not_called()
 
     def test_windows_ssl_context_patch_passes_explicit_ca_parameters(self) -> None:
         sentinel_context = mock.Mock(spec=ssl.SSLContext)
