@@ -1,5 +1,6 @@
 !define ASTRBOT_BACKEND_CLEANUP_SCRIPT_SOURCE "${__FILEDIR__}\kill-backend-processes.ps1"
 !define ASTRBOT_BACKEND_CLEANUP_SCRIPT_EXTRACTED "$PLUGINSDIR\kill-backend-processes.ps1"
+!define ASTRBOT_BACKEND_CLEANUP_INSTALL_DIR_ENV "ASTRBOT_CLEANUP_INSTALL_DIR"
 
 !macro NSIS_RUN_BACKEND_CLEANUP
   ; Ensure packaged backend processes do not keep install files locked.
@@ -18,8 +19,20 @@
   IfFileExists "$0" +2 0
     StrCpy $0 "powershell.exe"
   StrCpy $1 "${ASTRBOT_BACKEND_CLEANUP_SCRIPT_EXTRACTED}"
-  nsExec::ExecToLog '"$0" -NoProfile -ExecutionPolicy Bypass -File "$1" -InstallDir "$INSTDIR"'
+  ; Pass $INSTDIR via environment variable instead of -InstallDir "$INSTDIR" so
+  ; trailing backslashes (e.g. D:\ or /D=D:\AstrBot\) never trigger Win32
+  ; CommandLineToArgvW \" quote escaping.
+  Push $3
+  StrCpy $3 "$INSTDIR"
+  System::Call 'kernel32::SetEnvironmentVariable(t "${ASTRBOT_BACKEND_CLEANUP_INSTALL_DIR_ENV}", t r3) i.r2'
+  Pop $3
+  ${If} $2 = 0
+    DetailPrint "Failed to set ${ASTRBOT_BACKEND_CLEANUP_INSTALL_DIR_ENV} for backend process cleanup."
+    Abort "Failed to prepare AstrBot backend cleanup environment. Please close AstrBot and retry."
+  ${EndIf}
+  nsExec::ExecToLog '"$0" -NoProfile -ExecutionPolicy Bypass -File "$1"'
   Pop $2
+  System::Call 'kernel32::SetEnvironmentVariable(t "${ASTRBOT_BACKEND_CLEANUP_INSTALL_DIR_ENV}", p 0)'
   ${If} $2 != "0"
     DetailPrint "Backend process cleanup failed with exit code $2."
     Abort "Failed to stop running AstrBot backend processes (exit code $2). Please close AstrBot and retry."

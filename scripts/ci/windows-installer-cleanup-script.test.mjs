@@ -133,12 +133,36 @@ if (process.platform === 'win32') {
         @{ input = '\\\\?\\D:\\AstrBot\\backend\\launch_backend.py'; expected = 'D:\\AstrBot\\backend\\launch_backend.py' },
         @{ input = '\\\\?\\UNC\\server\\share\\AstrBot\\backend\\launch_backend.py'; expected = '\\\\server\\share\\AstrBot\\backend\\launch_backend.py' },
         @{ input = '\\\\?\\C:\\'; expected = 'C:\\' },
+        @{ input = '\\\\?\\D:'; expected = 'D:\\' },
         @{ input = 'C:\\'; expected = 'C:\\' },
-        @{ input = 'D:\\AstrBot\\'; expected = 'D:\\AstrBot' }
+        @{ input = 'D:\\'; expected = 'D:\\' },
+        @{ input = 'D:'; expected = 'D:\\' },
+        @{ input = 'D:\\AstrBot\\'; expected = 'D:\\AstrBot' },
+        @{ input = 'D:\\AstrBot\\\\\\'; expected = 'D:\\AstrBot' }
       )
       foreach ($c in $checks) {
         $actual = ConvertTo-NormalizedPath -PathValue $c.input
         if ($actual -ine $c.expected) { throw "ConvertTo-NormalizedPath('$($c.input)'): expected='$($c.expected)' actual='$actual'" }
+        $actualAllowRel = ConvertTo-NormalizedPath -PathValue $c.input -AllowRelative
+        if ($actualAllowRel -ine $c.expected) { throw "ConvertTo-NormalizedPath('$($c.input)' -AllowRelative): expected='$($c.expected)' actual='$actualAllowRel'" }
+      }
+      # Ensure bare drive designator (X:) resolves to X:\ even when CWD on drive X: is a nested subdirectory.
+      $nestedDir = Join-Path ([System.IO.Path]::GetTempPath()) 'astrbot-bare-drive-cwd-check'
+      New-Item -ItemType Directory -Path $nestedDir -Force | Out-Null
+      $origLoc = Get-Location
+      try {
+        Set-Location -LiteralPath $nestedDir
+        $drivePrefix = $nestedDir.Substring(0, 2)
+        $expectedRoot = $drivePrefix + '\\'
+        $resolvedBare = ConvertTo-NormalizedPath -PathValue $drivePrefix -AllowRelative
+        if ($resolvedBare -ine $expectedRoot) { throw "bare drive '$drivePrefix' resolved to '$resolvedBare' instead of '$expectedRoot'" }
+      } finally {
+        Set-Location -LiteralPath $origLoc
+        Remove-Item -LiteralPath $nestedDir -Force -ErrorAction SilentlyContinue
+      }
+      foreach ($malformed in @('D:"', 'D:\\AstrBot"', '\\\\server\\share"\\AstrBot')) {
+        if ($null -ne (ConvertTo-NormalizedPath -PathValue $malformed)) { throw "malformed path '$malformed' must fail closed" }
+        if ($null -ne (ConvertTo-NormalizedPath -PathValue $malformed -AllowRelative)) { throw "malformed path '$malformed' (-AllowRelative) must fail closed" }
       }
       if ((Get-PathPrefixWithSeparator -NormalizedPath 'C:\\') -ine 'C:\\') { throw 'drive root prefix mismatch' }
       if ((Get-PathPrefixWithSeparator -NormalizedPath 'D:\\AstrBot') -ine 'D:\\AstrBot\\') { throw 'dir prefix mismatch' }
@@ -629,6 +653,57 @@ if (process.platform === 'win32') {
       assert.doesNotMatch(cliOutput, new RegExp(`matched process: pid=${pluginChild.pid}\\b`));
       assert.throws(() => process.kill(backendChild.pid, 0), 'backend child should have been terminated');
       assert.doesNotThrow(() => process.kill(pluginChild.pid, 0), 'unrelated plugin python should stay alive');
+
+      // End-to-end CLI via ASTRBOT_CLEANUP_INSTALL_DIR with trailing backslash (simulating NSIS /D=D:\AstrBot\):
+      // bypasses Win32 CommandLineToArgvW \" quote escaping and stops the packaged backend cleanly.
+      const envBackendChild = spawnChild(fakePyExe, [backendScript]);
+      const envCliOutput = execFileSync(
+        'powershell.exe',
+        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptFilePath],
+        {
+          encoding: 'utf8',
+          env: { ...process.env, ASTRBOT_CLEANUP_INSTALL_DIR: `${tempRoot}\\` },
+        }
+      );
+      assert.match(envCliOutput, /\[astrbot-installer\] install root:/);
+      assert.match(envCliOutput, new RegExp(`matched process: pid=${envBackendChild.pid}\\b`));
+      assert.doesNotMatch(envCliOutput, new RegExp(`matched process: pid=${pluginChild.pid}\\b`));
+      assert.throws(() => process.kill(envBackendChild.pid, 0), 'env-passed trailing-backslash install root must stop backend');
+      assert.doesNotThrow(() => process.kill(pluginChild.pid, 0), 'unrelated plugin python should stay alive');
+
+      // Explicit -InstallDir remains backward-compatible and takes precedence over ASTRBOT_CLEANUP_INSTALL_DIR.
+      const overrideBackendChild = spawnChild(fakePyExe, [backendScript]);
+      const overrideCliOutput = execFileSync(
+        'powershell.exe',
+        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptFilePath, '-InstallDir', tempRoot],
+        {
+          encoding: 'utf8',
+          env: { ...process.env, ASTRBOT_CLEANUP_INSTALL_DIR: 'D:"' },
+        }
+      );
+      assert.match(overrideCliOutput, new RegExp(`matched process: pid=${overrideBackendChild.pid}\\b`));
+      assert.throws(() => process.kill(overrideBackendChild.pid, 0), 'explicit -InstallDir must override env var');
+      assert.doesNotThrow(() => process.kill(pluginChild.pid, 0), 'unrelated plugin python should stay alive');
+
+      // Malformed non-empty install paths (such as mangled CommandLineToArgvW quotes D:" or D:\AstrBot")
+      // must emit a warning and fail closed with exit code 1 rather than silently succeeding.
+      for (const badCase of [
+        { label: 'env D:"', args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptFilePath], env: { ...process.env, ASTRBOT_CLEANUP_INSTALL_DIR: 'D:"' } },
+        { label: 'env D:\\AstrBot"', args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptFilePath], env: { ...process.env, ASTRBOT_CLEANUP_INSTALL_DIR: 'D:\\AstrBot"' } },
+        { label: 'param D:"', args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptFilePath, '-InstallDir', 'D:"'], env: { ...process.env } },
+        { label: 'param D:\\AstrBot"', args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptFilePath, '-InstallDir', 'D:\\AstrBot"'], env: { ...process.env } },
+      ]) {
+        let failedError = null;
+        try {
+          execFileSync('powershell.exe', badCase.args, { encoding: 'utf8', env: badCase.env });
+        } catch (err) {
+          failedError = err;
+        }
+        assert.ok(failedError, `expected malformed install dir (${badCase.label}) to exit non-zero`);
+        assert.equal(failedError.status, 1, `expected exit code 1 for ${badCase.label}`);
+        const combinedOutput = `${failedError.stdout ?? ''}\n${failedError.stderr ?? ''}`;
+        assert.match(combinedOutput, /failed to normalize install root/i, `expected warning for ${badCase.label}`);
+      }
     } finally {
       await Promise.all(
         children.map((child) => {
@@ -731,19 +806,21 @@ if (process.platform === 'win32') {
       assert.equal(existsSync(installerExe), true, 'expected compiled NSIS installer');
 
       // 1. In-place upgrade: PREINSTALL runs before resources are extracted; old root marker must never execute.
+      // Pass a trailing backslash via /D=... when temp path has no spaces so NSIS exercises trailing-backslash $INSTDIR.
       const upgradeBackendChild = spawnChild(fakePyExe, [backendScript]);
       const pluginChild = spawnChild(fakePyExe, [pluginScript]);
+      const installArgs = installRoot.includes(' ') ? ['/S'] : ['/S', `/D=${installRoot}\\`];
 
-      await execFileAsync(installerExe, ['/S'], { encoding: 'utf8' });
+      await execFileAsync(installerExe, installArgs, { encoding: 'utf8' });
 
       assert.equal(existsSync(markerFlagPath), false, 'old root marker script must never run during in-place upgrade');
       assert.equal(await readFile(join(installRoot, 'installed-marker.txt'), 'utf8'), 'upgraded-ok\n');
       assert.throws(() => process.kill(upgradeBackendChild.pid, 0), 'embedded incoming cleanup script must stop packaged backend');
       assert.doesNotThrow(() => process.kill(pluginChild.pid, 0), 'embedded incoming cleanup script must leave unrelated plugin python running');
 
-      // 2. Uninstall: PREUNINSTALL also uses embedded $PLUGINSDIR copy rather than old root marker script.
+      // 2. Uninstall: PREUNINSTALL also uses embedded $PLUGINSDIR copy and handles trailing-backslash _?=... cleanly.
       const uninstallBackendChild = spawnChild(fakePyExe, [backendScript]);
-      await execFileAsync(join(installRoot, 'uninstall.exe'), ['/S', `_?=${installRoot}`], { encoding: 'utf8' });
+      await execFileAsync(join(installRoot, 'uninstall.exe'), ['/S', `_?=${installRoot}\\`], { encoding: 'utf8' });
 
       assert.equal(existsSync(markerFlagPath), false, 'old root marker script must never run during uninstall');
       assert.equal(existsSync(join(installRoot, 'installed-marker.txt')), false, 'uninstaller should remove installed payload');
@@ -766,20 +843,27 @@ if (process.platform === 'win32') {
 
 test('nsis installer hook embeds incoming cleanup script into $PLUGINSDIR and aborts on extraction or cleanup failure', async () => {
   const source = await readFile(hookPath, 'utf8');
-  const bodyText = extractNsisMacroBody(source, 'NSIS_RUN_BACKEND_CLEANUP').join('\n');
-  const initIdx = bodyText.search(/\bInitPluginsDir\b/);
-  const extractIdx = bodyText.search(/File\s+"\/oname=\$\{ASTRBOT_BACKEND_CLEANUP_SCRIPT_EXTRACTED\}"\s+"\$\{ASTRBOT_BACKEND_CLEANUP_SCRIPT_SOURCE\}"/);
-  const execIdx = bodyText.search(/nsExec::ExecToLog/);
+  const codeText = extractNsisMacroBody(source, 'NSIS_RUN_BACKEND_CLEANUP')
+    .filter((line) => line.length > 0 && !line.startsWith(';'))
+    .join('\n');
+  const initIdx = codeText.search(/\bInitPluginsDir\b/);
+  const extractIdx = codeText.search(/File\s+"\/oname=\$\{ASTRBOT_BACKEND_CLEANUP_SCRIPT_EXTRACTED\}"\s+"\$\{ASTRBOT_BACKEND_CLEANUP_SCRIPT_SOURCE\}"/);
+  const setEnvIdx = codeText.search(/System::Call\s+'kernel32::SetEnvironmentVariable\(t "\$\{ASTRBOT_BACKEND_CLEANUP_INSTALL_DIR_ENV\}",\s*t r3\)\s*i\.r2'/);
+  const execIdx = codeText.search(/nsExec::ExecToLog\s+'"\$0"\s+-NoProfile\s+-ExecutionPolicy\s+Bypass\s+-File\s+"\$1"'/);
+  const unsetEnvIdx = codeText.search(/System::Call\s+'kernel32::SetEnvironmentVariable\(t "\$\{ASTRBOT_BACKEND_CLEANUP_INSTALL_DIR_ENV\}",\s*p 0\)'/);
 
   assert.equal(getNsisDefineValue(source, 'ASTRBOT_BACKEND_CLEANUP_SCRIPT_SOURCE'), '${__FILEDIR__}\\kill-backend-processes.ps1');
   assert.equal(getNsisDefineValue(source, 'ASTRBOT_BACKEND_CLEANUP_SCRIPT_EXTRACTED'), '$PLUGINSDIR\\kill-backend-processes.ps1');
-  assert.ok(initIdx !== -1 && extractIdx !== -1 && execIdx !== -1);
-  assert.ok(initIdx < extractIdx && extractIdx < execIdx);
-  assert.doesNotMatch(bodyText, /\$INSTDIR\\(?:_up_\\resources\\)?kill-backend-processes\.ps1/i);
-  assert.match(bodyText, /\$\{If\}\s+\$\{Errors\}/);
-  assert.match(bodyText, /Pop\s+\$2/);
-  assert.match(bodyText, /\$\{If\}\s+\$2\s+!=\s+"0"/);
-  assert.match(bodyText, /\bAbort\b/);
+  assert.equal(getNsisDefineValue(source, 'ASTRBOT_BACKEND_CLEANUP_INSTALL_DIR_ENV'), 'ASTRBOT_CLEANUP_INSTALL_DIR');
+  assert.ok(initIdx !== -1 && extractIdx !== -1 && setEnvIdx !== -1 && execIdx !== -1 && unsetEnvIdx !== -1);
+  assert.ok(initIdx < extractIdx && extractIdx < setEnvIdx && setEnvIdx < execIdx && execIdx < unsetEnvIdx);
+  assert.doesNotMatch(codeText, /\$INSTDIR\\(?:_up_\\resources\\)?kill-backend-processes\.ps1/i);
+  assert.doesNotMatch(codeText, /-InstallDir\b/i);
+  assert.match(codeText, /\$\{If\}\s+\$\{Errors\}/);
+  assert.match(codeText, /\$\{If\}\s+\$2\s*=\s*0/);
+  assert.match(codeText, /Pop\s+\$2/);
+  assert.match(codeText, /\$\{If\}\s+\$2\s+!=\s+"0"/);
+  assert.match(codeText, /\bAbort\b/);
 });
 
 test('nsis post-install hook removes updater staging without touching user data', async () => {

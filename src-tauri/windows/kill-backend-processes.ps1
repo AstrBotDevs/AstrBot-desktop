@@ -95,6 +95,19 @@ public static class AstrBotCleanupNative {
         }
     }
 
+    private static bool IsAsciiLetter(char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    }
+
+    private static bool HasInvalidPathSegmentChars(string segment) {
+        foreach (char c in segment) {
+            if (c < 0x20 || c == '"' || c == '<' || c == '>' || c == '|' || c == '*' || c == '?' || c == ':') {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public static string NormalizeAbsolutePath(string path) {
         if (string.IsNullOrWhiteSpace(path)) return null;
         string candidate = path.Trim();
@@ -116,9 +129,13 @@ public static class AstrBotCleanupNative {
             string[] uncParts = candidate.Substring(2).Split(new char[] { '\\' }, StringSplitOptions.RemoveEmptyEntries);
             if (uncParts.Length < 2) return null;
             if (uncParts[0] == "." || uncParts[0] == ".." || uncParts[0] == "?" || uncParts[1] == "." || uncParts[1] == "..") return null;
+            if (HasInvalidPathSegmentChars(uncParts[0]) || HasInvalidPathSegmentChars(uncParts[1])) return null;
             root = @"\\" + uncParts[0] + @"\" + uncParts[1];
             remainder = uncParts.Length > 2 ? string.Join(@"\", uncParts, 2, uncParts.Length - 2) : string.Empty;
-        } else if (candidate.Length >= 3 && char.IsLetter(candidate[0]) && candidate[1] == ':' && candidate[2] == '\\') {
+        } else if (candidate.Length == 2 && IsAsciiLetter(candidate[0]) && candidate[1] == ':') {
+            root = candidate + @"\";
+            remainder = string.Empty;
+        } else if (candidate.Length >= 3 && IsAsciiLetter(candidate[0]) && candidate[1] == ':' && candidate[2] == '\\') {
             root = candidate.Substring(0, 3);
             remainder = candidate.Substring(3);
         } else {
@@ -132,6 +149,7 @@ public static class AstrBotCleanupNative {
                 if (segments.Count > 0) segments.RemoveAt(segments.Count - 1);
                 continue;
             }
+            if (HasInvalidPathSegmentChars(rawSegment)) return null;
             segments.Add(rawSegment);
         }
 
@@ -270,6 +288,12 @@ function ConvertTo-NormalizedPath {
         $candidate = '\\' + $candidate.Substring(8)
     } elseif ($candidate.StartsWith('\\?\', [System.StringComparison]::OrdinalIgnoreCase)) {
         $candidate = $candidate.Substring(4)
+    }
+
+    # Treat bare drive designators (e.g. NSIS drive-root $INSTDIR "D:") as the drive root
+    # rather than letting Path.GetFullPath resolve them to the process's drive-relative CWD.
+    if ($candidate -match '^[A-Za-z]:$') {
+        $candidate = $candidate + '\'
     }
 
     $isAbsolute = $candidate -match '^[a-zA-Z]:[\\/]' -or $candidate.StartsWith('\\')
@@ -734,15 +758,25 @@ function Invoke-BackendCleanup {
 
     $setExitCode = { param([int]$Code) if ($null -ne $ExitCodeOut) { $ExitCodeOut.Value = $Code } }
 
-    if ([string]::IsNullOrWhiteSpace($InstallDir)) { & $setExitCode 0; return }
+    $effectiveInstallDir = if ($PSBoundParameters.ContainsKey('InstallDir')) {
+        $InstallDir
+    } else {
+        $env:ASTRBOT_CLEANUP_INSTALL_DIR
+    }
+
+    if ([string]::IsNullOrWhiteSpace($effectiveInstallDir)) { & $setExitCode 0; return }
     if (-not ('AstrBotCleanupNative' -as [type])) {
         Write-Warning "[astrbot-installer] native Win32 helpers are unavailable; failing closed"
         & $setExitCode 1
         return
     }
 
-    $installRootRaw = ConvertTo-NormalizedPath -PathValue $InstallDir -AllowRelative
-    if ([string]::IsNullOrWhiteSpace($installRootRaw)) { & $setExitCode 0; return }
+    $installRootRaw = ConvertTo-NormalizedPath -PathValue $effectiveInstallDir -AllowRelative
+    if ([string]::IsNullOrWhiteSpace($installRootRaw)) {
+        Write-Warning "[astrbot-installer] failed to normalize install root: $effectiveInstallDir"
+        & $setExitCode 1
+        return
+    }
 
     if (-not [AstrBotCleanupNative]::DirectoryExists($installRootRaw)) {
         Write-Output "[astrbot-installer] install root: $installRootRaw"
@@ -800,6 +834,10 @@ function Invoke-BackendCleanup {
 if ($MyInvocation.InvocationName -ne '.') {
     $ErrorActionPreference = "SilentlyContinue"
     $cleanupExitCode = 0
-    Invoke-BackendCleanup -InstallDir $InstallDir -ExitCodeOut ([ref]$cleanupExitCode)
+    $invokeParams = @{ ExitCodeOut = ([ref]$cleanupExitCode) }
+    if ($PSBoundParameters.ContainsKey('InstallDir')) {
+        $invokeParams['InstallDir'] = $InstallDir
+    }
+    Invoke-BackendCleanup @invokeParams
     exit $cleanupExitCode
 }
