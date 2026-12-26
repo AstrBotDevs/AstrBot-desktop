@@ -34,6 +34,16 @@ struct ActiveStopSnapshot {
 }
 
 #[cfg(target_os = "windows")]
+enum NormalStopTarget<'a> {
+    NothingRunning,
+    ClaimedChild(ClaimedChildStop<'a>),
+    ClaimedPending(
+        process_control::PendingDescendantCleanup,
+        ActiveStopGuard<'a>,
+    ),
+}
+
+#[cfg(target_os = "windows")]
 enum SystemShutdownStopTarget<'a> {
     NothingRunning,
     ClaimedChild(ClaimedChildStop<'a>),
@@ -54,6 +64,7 @@ struct ActiveStopGuard<'a> {
 
 #[cfg(target_os = "windows")]
 impl<'a> ActiveStopGuard<'a> {
+    #[cfg(test)]
     fn register(
         state: &'a BackendState,
         pid: u32,
@@ -358,106 +369,132 @@ impl BackendState {
         }
     }
 
+    /// Atomically inspect `child`, `active_stop`, and `pending_descendant_cleanup` under the
+    /// canonical lock order (`child` -> `active_stop` -> `pending_descendant_cleanup`) so
+    /// concurrent stops never fall through to `NothingRunning` while another stop owns a restored
+    /// child or pending descendant cleanup, and wait time is deducted against `deadline`.
     #[cfg(target_os = "windows")]
-    fn wait_for_active_stop_to_clear(&self, timeout: Duration) -> bool {
-        let start = Instant::now();
-        let mut guard = match self.active_stop.lock() {
-            Ok(guard) => guard,
-            Err(error) => error.into_inner(),
-        };
-        while guard.is_some() {
-            let remaining = timeout.saturating_sub(start.elapsed());
-            if remaining.is_zero() {
-                return false;
-            }
-            let (next_guard, wait_result) = match self.active_stop_cv.wait_timeout(guard, remaining)
-            {
-                Ok(result) => result,
+    fn acquire_target_for_normal_stop(
+        &self,
+        deadline: Instant,
+        timeout: Duration,
+    ) -> Result<NormalStopTarget<'_>, String> {
+        let mut waited_for_active_stop = false;
+        loop {
+            let mut child_guard = self
+                .child
+                .lock()
+                .map_err(|_| "Backend process lock poisoned.".to_string())?;
+            let mut active_guard = match self.active_stop.lock() {
+                Ok(guard) => guard,
                 Err(error) => error.into_inner(),
             };
-            guard = next_guard;
-            if wait_result.timed_out() && guard.is_some() {
-                return false;
+            let mut pending_guard = match self.pending_descendant_cleanup.lock() {
+                Ok(guard) => guard,
+                Err(error) => error.into_inner(),
+            };
+
+            if active_guard.is_some() {
+                waited_for_active_stop = true;
+                // Release child and pending locks before waiting so the in-flight stop's
+                // `finish_restoring` can acquire locks in canonical order without deadlock.
+                drop(pending_guard);
+                drop(child_guard);
+
+                while active_guard.is_some() {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(format!(
+                            "Another backend stop did not complete within {}ms.",
+                            timeout.as_millis()
+                        ));
+                    }
+                    let (next_guard, wait_result) =
+                        match self.active_stop_cv.wait_timeout(active_guard, remaining) {
+                            Ok(result) => result,
+                            Err(error) => error.into_inner(),
+                        };
+                    active_guard = next_guard;
+                    if wait_result.timed_out() && active_guard.is_some() {
+                        return Err(format!(
+                            "Another backend stop did not complete within {}ms.",
+                            timeout.as_millis()
+                        ));
+                    }
+                }
+                drop(active_guard);
+                continue;
+            }
+
+            if child_guard.is_none() && pending_guard.is_none() {
+                return Ok(NormalStopTarget::NothingRunning);
+            }
+
+            if waited_for_active_stop
+                && deadline.saturating_duration_since(Instant::now()).is_zero()
+            {
+                return Err(format!(
+                    "Another backend stop did not complete within {}ms.",
+                    timeout.as_millis()
+                ));
+            }
+
+            if let Some(child) = child_guard.take() {
+                let pid = child.id();
+                let root_created_at = process_control::capture_child_creation_time(&child);
+                let pinned_root_handle =
+                    process_control::PinnedProcessHandle::duplicate_from_child(&child)
+                        .ok()
+                        .map(Arc::new);
+                let process_job = self.cloned_process_job_for_pid(pid);
+                let abort_flag = Arc::new(AtomicBool::new(false));
+                let stop_id = self.next_stop_id.fetch_add(1, Ordering::AcqRel);
+                *active_guard = Some(process_control::ActiveBackendStop {
+                    stop_id,
+                    pid,
+                    root_created_at,
+                    process_job,
+                    pinned_root_handle,
+                    abort_graceful_wait: abort_flag.clone(),
+                });
+                drop(pending_guard);
+                drop(active_guard);
+                drop(child_guard);
+                return Ok(NormalStopTarget::ClaimedChild(ClaimedChildStop {
+                    child,
+                    abort_flag,
+                    stop_guard: ActiveStopGuard {
+                        state: self,
+                        stop_id,
+                        released: false,
+                    },
+                }));
+            }
+
+            if let Some(pending) = pending_guard.take() {
+                let stop_id = self.next_stop_id.fetch_add(1, Ordering::AcqRel);
+                let pinned_root_handle = pending.clone_or_duplicate_pinned_root();
+                *active_guard = Some(process_control::ActiveBackendStop {
+                    stop_id,
+                    pid: pending.root_pid,
+                    root_created_at: pending.root_created_at,
+                    process_job: pending.process_job.clone(),
+                    pinned_root_handle,
+                    abort_graceful_wait: Arc::new(AtomicBool::new(false)),
+                });
+                drop(pending_guard);
+                drop(active_guard);
+                drop(child_guard);
+                return Ok(NormalStopTarget::ClaimedPending(
+                    pending,
+                    ActiveStopGuard {
+                        state: self,
+                        stop_id,
+                        released: false,
+                    },
+                ));
             }
         }
-        true
-    }
-
-    #[cfg(target_os = "windows")]
-    fn claim_child_for_stop(&self) -> Result<Option<ClaimedChildStop<'_>>, String> {
-        let mut guard = self
-            .child
-            .lock()
-            .map_err(|_| "Backend process lock poisoned.".to_string())?;
-        let Some(child) = guard.take() else {
-            return Ok(None);
-        };
-        let pid = child.id();
-        let root_created_at = process_control::capture_child_creation_time(&child);
-        let pinned_root_handle = process_control::PinnedProcessHandle::duplicate_from_child(&child)
-            .ok()
-            .map(Arc::new);
-        let process_job = self.cloned_process_job_for_pid(pid);
-        let abort_flag = Arc::new(AtomicBool::new(false));
-        // Register active_stop before releasing self.child (lock order: child -> active_stop)
-        // so WM_QUERYENDSESSION, concurrent stops, and spawn never observe an empty gap.
-        let stop_guard = ActiveStopGuard::register(
-            self,
-            pid,
-            root_created_at,
-            process_job,
-            pinned_root_handle,
-            abort_flag.clone(),
-        );
-        drop(guard);
-        Ok(Some(ClaimedChildStop {
-            child,
-            abort_flag,
-            stop_guard,
-        }))
-    }
-
-    #[cfg(target_os = "windows")]
-    fn claim_pending_descendant_cleanup_for_stop(
-        &self,
-    ) -> Option<(
-        process_control::PendingDescendantCleanup,
-        ActiveStopGuard<'_>,
-    )> {
-        // Acquire active_stop before pending_descendant_cleanup (lock order: active_stop -> pending)
-        // so ownership transfers atomically with zero gap where both slots are None.
-        let mut active_guard = match self.active_stop.lock() {
-            Ok(guard) => guard,
-            Err(error) => error.into_inner(),
-        };
-        if active_guard.is_some() {
-            return None;
-        }
-        let mut pending_guard = match self.pending_descendant_cleanup.lock() {
-            Ok(guard) => guard,
-            Err(error) => error.into_inner(),
-        };
-        let pending = pending_guard.take()?;
-        let stop_id = self.next_stop_id.fetch_add(1, Ordering::AcqRel);
-        let pinned_root_handle = pending.clone_or_duplicate_pinned_root();
-        *active_guard = Some(process_control::ActiveBackendStop {
-            stop_id,
-            pid: pending.root_pid,
-            root_created_at: pending.root_created_at,
-            process_job: pending.process_job.clone(),
-            pinned_root_handle,
-            abort_graceful_wait: Arc::new(AtomicBool::new(false)),
-        });
-        drop(pending_guard);
-        drop(active_guard);
-        Some((
-            pending,
-            ActiveStopGuard {
-                state: self,
-                stop_id,
-                released: false,
-            },
-        ))
     }
 
     #[cfg(target_os = "windows")]
@@ -465,7 +502,8 @@ impl BackendState {
         &self,
         mut pending: process_control::PendingDescendantCleanup,
         stop_guard: ActiveStopGuard<'_>,
-        timeout: Duration,
+        remaining_timeout: Duration,
+        total_timeout: Duration,
     ) -> Result<(), String> {
         let pid = pending.root_pid;
         self.restart_stop_pid.store(pid, Ordering::Release);
@@ -480,7 +518,7 @@ impl BackendState {
             pending.is_root_pinned(),
             pending.process_job.as_deref(),
             &mut pending.descendants,
-            timeout,
+            remaining_timeout,
             &append_desktop_log,
         );
         if cleaned {
@@ -500,50 +538,43 @@ impl BackendState {
         stop_guard.finish_restoring(None, Some(pending), None, None);
         Err(format!(
             "Backend descendant cleanup did not complete after {}ms stop timeout.",
-            timeout.as_millis()
+            total_timeout.as_millis()
         ))
     }
 
     #[cfg(target_os = "windows")]
     pub(crate) fn stop_backend_with_timeout(&self, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
         self.stop_backend_log_rotation_worker();
 
-        // Atomically claim the Child and register active_stop before releasing self.child
-        // so the mutex is never held across waits and no handoff gap exists.
-        let mut claimed = self.claim_child_for_stop()?;
-
-        if claimed.is_none() {
-            if !self.wait_for_active_stop_to_clear(timeout) {
-                return Err(format!(
-                    "Another backend stop did not complete within {}ms.",
-                    timeout.as_millis()
-                ));
-            }
-            claimed = self.claim_child_for_stop()?;
-        }
-
-        let Some(ClaimedChildStop {
-            mut child,
-            abort_flag,
-            stop_guard,
-            ..
-        }) = claimed
-        else {
-            if let Some((pending, pending_stop_guard)) =
-                self.claim_pending_descendant_cleanup_for_stop()
-            {
-                return self.retry_pending_descendant_cleanup(pending, pending_stop_guard, timeout);
-            }
-            if let Some(pid) = self.last_recorded_pid() {
-                let _ = self.restart_stop_pid.compare_exchange(
-                    0,
-                    pid,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
-            }
-            return Ok(());
-        };
+        let (mut child, abort_flag, stop_guard) =
+            match self.acquire_target_for_normal_stop(deadline, timeout)? {
+                NormalStopTarget::NothingRunning => {
+                    if let Some(pid) = self.last_recorded_pid() {
+                        let _ = self.restart_stop_pid.compare_exchange(
+                            0,
+                            pid,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                    }
+                    return Ok(());
+                }
+                NormalStopTarget::ClaimedPending(pending, pending_stop_guard) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    return self.retry_pending_descendant_cleanup(
+                        pending,
+                        pending_stop_guard,
+                        remaining,
+                        timeout,
+                    );
+                }
+                NormalStopTarget::ClaimedChild(ClaimedChildStop {
+                    child,
+                    abort_flag,
+                    stop_guard,
+                }) => (child, abort_flag, stop_guard),
+            };
 
         let pid = child.id();
         // Keep the stop target even when this handle has already exited, so update
@@ -563,6 +594,7 @@ impl BackendState {
 
         if let Some(status) = already_exited {
             let process_job = self.take_process_job(pid);
+            let remaining = deadline.saturating_duration_since(Instant::now());
             if let Some(mut pending) = self.take_pending_descendant_cleanup_for_pid(pid) {
                 if pending.root_created_at.is_none() {
                     pending.root_created_at = process_control::capture_child_creation_time(&child);
@@ -573,7 +605,8 @@ impl BackendState {
                 if pending.process_job.is_none() {
                     pending.process_job = process_job;
                 }
-                return self.retry_pending_descendant_cleanup(pending, stop_guard, timeout);
+                return self
+                    .retry_pending_descendant_cleanup(pending, stop_guard, remaining, timeout);
             }
             // Always run descendant cleanup while `child` still pins `pid`, including when Job
             // Object creation/assignment failed so the parent-verified Toolhelp fallback runs
@@ -586,7 +619,7 @@ impl BackendState {
                 true,
                 process_job.as_deref(),
                 &mut descendants,
-                timeout,
+                remaining,
                 &append_desktop_log,
             ) {
                 stop_guard.finish_restoring(
@@ -631,12 +664,13 @@ impl BackendState {
             .map(|pending| pending.descendants)
             .unwrap_or_default();
 
+        let remaining = deadline.saturating_duration_since(Instant::now());
         let outcome = process_control::stop_child_process_gracefully(
             &mut child,
             shutdown_event.as_ref(),
             process_job.as_deref(),
             &initial_descendants,
-            timeout,
+            remaining,
             Some(&abort_flag),
             append_desktop_log,
         );
@@ -1859,14 +1893,20 @@ mod tests {
         *state.child.lock().expect("lock child") = Some(child);
 
         // Claiming child must atomically populate active_stop before releasing child.
-        let super::ClaimedChildStop {
-            child: mut claimed_child,
-            stop_guard,
-            ..
-        } = state
-            .claim_child_for_stop()
-            .expect("claim child")
-            .expect("expected child to be claimed");
+        let (mut claimed_child, stop_guard) = match state
+            .acquire_target_for_normal_stop(
+                std::time::Instant::now() + Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .expect("acquire child target")
+        {
+            super::NormalStopTarget::ClaimedChild(super::ClaimedChildStop {
+                child,
+                stop_guard,
+                ..
+            }) => (child, stop_guard),
+            _ => panic!("expected child to be claimed"),
+        };
         let root_created_at = process_control::capture_child_creation_time(&claimed_child);
         assert!(state.child.lock().expect("lock child").is_none());
         assert!(
@@ -1878,24 +1918,35 @@ mod tests {
         // Transitioning to pending_descendant_cleanup before finishing stop_guard leaves no gap.
         let _ = claimed_child.kill();
         let _ = claimed_child.wait();
-        state.store_pending_descendant_cleanup(process_control::PendingDescendantCleanup {
-            launcher_handle: Some(claimed_child),
-            pinned_root_handle: None,
-            root_pid: child_pid,
-            root_created_at,
-            process_job: None,
-            descendants: Vec::new(),
-        });
-        stop_guard.finish();
+        stop_guard.finish_restoring(
+            None,
+            Some(process_control::PendingDescendantCleanup {
+                launcher_handle: Some(claimed_child),
+                pinned_root_handle: None,
+                root_pid: child_pid,
+                root_created_at,
+                process_job: None,
+                descendants: Vec::new(),
+            }),
+            None,
+            None,
+        );
         assert!(
             state.has_active_stop_or_pending_descendant_cleanup(),
             "pending_descendant_cleanup must retain ownership after stop_guard finishes"
         );
 
         // Claiming pending_descendant_cleanup must atomically populate active_stop.
-        let (pending, pending_guard) = state
-            .claim_pending_descendant_cleanup_for_stop()
-            .expect("expected pending cleanup to be claimed");
+        let (pending, pending_guard) = match state
+            .acquire_target_for_normal_stop(
+                std::time::Instant::now() + Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .expect("acquire pending target")
+        {
+            super::NormalStopTarget::ClaimedPending(pending, guard) => (pending, guard),
+            _ => panic!("expected pending cleanup to be claimed"),
+        };
         assert!(state
             .pending_descendant_cleanup
             .lock()
@@ -1908,6 +1959,15 @@ mod tests {
         drop(pending);
         pending_guard.finish();
         assert!(!state.has_active_stop_or_pending_descendant_cleanup());
+        assert!(matches!(
+            state
+                .acquire_target_for_normal_stop(
+                    std::time::Instant::now() + Duration::from_secs(1),
+                    Duration::from_secs(1),
+                )
+                .expect("acquire idle target"),
+            super::NormalStopTarget::NothingRunning
+        ));
     }
 
     #[test]
@@ -1963,6 +2023,14 @@ mod tests {
         pid: u32,
         handle: windows_sys::Win32::Foundation::HANDLE,
     }
+
+    // SAFETY: Win32 process handles are kernel objects valid across threads in the same process,
+    // and shared methods only issue read-only `WaitForSingleObject` calls while `CloseHandle`
+    // executes exclusively in `Drop` after all references are gone.
+    #[cfg(target_os = "windows")]
+    unsafe impl Send for TestProcessHandleGuard {}
+    #[cfg(target_os = "windows")]
+    unsafe impl Sync for TestProcessHandleGuard {}
 
     #[cfg(target_os = "windows")]
     impl TestProcessHandleGuard {
@@ -2385,5 +2453,167 @@ mod tests {
                 "backend process must not survive a concurrent stop/shutdown race"
             );
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn windows_concurrent_dual_stop_racing_pending_cleanup_never_returns_false_ok_and_deducts_budget(
+    ) {
+        use crate::BackendState;
+        use std::{
+            os::windows::process::CommandExt,
+            process::{Command, Stdio},
+            sync::{atomic::AtomicBool, Arc},
+            thread,
+            time::Instant,
+        };
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        // Part 1: Two concurrent stops wake together after an active stop restores an unverifiable
+        // pending descendant cleanup. Neither caller may fall through to Ok(()) while the other
+        // owns cleanup, and elapsed active_stop wait time must be deducted from the timeout budget.
+        let mut launcher = Command::new("cmd.exe")
+            .args(["/C", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn short-lived launcher");
+        let _ = launcher.wait().expect("wait launcher");
+        let root_pid = launcher.id();
+        let root_created_at = process_control::capture_child_creation_time(&launcher);
+
+        let state = Arc::new(BackendState::default());
+        let initial_guard = super::ActiveStopGuard::register(
+            &state,
+            root_pid,
+            root_created_at,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let long_state = Arc::clone(&state);
+        let long_thread = thread::spawn(move || {
+            let started = Instant::now();
+            let result = long_state.stop_backend_with_timeout(Duration::from_millis(360));
+            (result, started.elapsed())
+        });
+        let short_state = Arc::clone(&state);
+        let short_thread = thread::spawn(move || {
+            let started = Instant::now();
+            let result = short_state.stop_backend_with_timeout(Duration::from_millis(180));
+            (result, started.elapsed())
+        });
+
+        // Hold active_stop long enough for both concurrent stops to park on active_stop_cv.
+        thread::sleep(Duration::from_millis(80));
+        initial_guard.finish_restoring(
+            None,
+            Some(process_control::PendingDescendantCleanup {
+                launcher_handle: Some(launcher),
+                pinned_root_handle: None,
+                root_pid,
+                root_created_at,
+                process_job: None,
+                descendants: vec![process_control::ProcessIdentity {
+                    pid: std::process::id(),
+                    created_at: None,
+                }],
+            }),
+            None,
+            None,
+        );
+
+        let (long_result, long_elapsed) = long_thread.join().expect("join long stop thread");
+        let (short_result, short_elapsed) = short_thread.join().expect("join short stop thread");
+
+        assert!(
+            long_result.is_err(),
+            "longer concurrent stop must never return Ok(()) while pending cleanup remains incomplete: {long_result:?}"
+        );
+        assert!(
+            short_result.is_err(),
+            "shorter concurrent stop must never return Ok(()) while another stop owns pending cleanup: {short_result:?}"
+        );
+        assert!(
+            short_elapsed >= Duration::from_millis(140)
+                && short_elapsed < Duration::from_millis(700),
+            "shorter stop must wait up to its deducted budget rather than returning early or hanging (took {}ms)",
+            short_elapsed.as_millis()
+        );
+        assert!(
+            long_elapsed >= Duration::from_millis(300) && long_elapsed < Duration::from_millis(900),
+            "longer stop must deduct active_stop wait time from its 360ms budget (took {}ms)",
+            long_elapsed.as_millis()
+        );
+        assert!(
+            state.has_active_stop_or_pending_descendant_cleanup(),
+            "incomplete pending cleanup must stay retained after both concurrent stops time out"
+        );
+        // Clear synthetic unverifiable pending state before Part 2.
+        let _ = state
+            .pending_descendant_cleanup
+            .lock()
+            .expect("lock pending")
+            .take();
+
+        // Part 2: When pending cleanup owns a real surviving worker, neither racing stop may
+        // return Ok(()) until that worker has actually exited.
+        let (launcher2, workers2) = spawn_exited_no_job_launcher_with_live_workers();
+        let root_pid2 = launcher2.id();
+        let root_created_at2 = process_control::capture_child_creation_time(&launcher2);
+        let state2 = Arc::new(BackendState::default());
+        state2.record_spawned_identity(root_pid2);
+        let initial_guard2 = super::ActiveStopGuard::register(
+            &state2,
+            root_pid2,
+            root_created_at2,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let workers_arc = Arc::new(workers2);
+        let s2_a = Arc::clone(&state2);
+        let w_a = Arc::clone(&workers_arc);
+        let t_a = thread::spawn(move || {
+            let res = s2_a.stop_backend_with_timeout(Duration::from_secs(3));
+            let any_alive_after_return = w_a.iter().any(TestProcessHandleGuard::is_alive);
+            (res, any_alive_after_return)
+        });
+        let s2_b = Arc::clone(&state2);
+        let w_b = Arc::clone(&workers_arc);
+        let t_b = thread::spawn(move || {
+            let res = s2_b.stop_backend_with_timeout(Duration::from_secs(3));
+            let any_alive_after_return = w_b.iter().any(TestProcessHandleGuard::is_alive);
+            (res, any_alive_after_return)
+        });
+
+        thread::sleep(Duration::from_millis(60));
+        initial_guard2.finish_restoring(
+            None,
+            Some(process_control::PendingDescendantCleanup {
+                launcher_handle: Some(launcher2),
+                pinned_root_handle: None,
+                root_pid: root_pid2,
+                root_created_at: root_created_at2,
+                process_job: None,
+                descendants: Vec::new(),
+            }),
+            None,
+            None,
+        );
+
+        let (res_a, alive_a) = t_a.join().expect("join racing stop A");
+        let (res_b, alive_b) = t_b.join().expect("join racing stop B");
+        assert!(res_a.is_ok(), "racing stop A should succeed: {res_a:?}");
+        assert!(res_b.is_ok(), "racing stop B should succeed: {res_b:?}");
+        assert!(
+            !alive_a && !alive_b,
+            "neither concurrent stop may return Ok(()) while a pending worker is still alive (alive_a={alive_a}, alive_b={alive_b})"
+        );
+        assert!(!state2.has_active_stop_or_pending_descendant_cleanup());
     }
 }

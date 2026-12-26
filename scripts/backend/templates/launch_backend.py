@@ -317,7 +317,7 @@ def _inject_main_thread_keyboard_interrupt() -> bool:
         return True
     if modified > 1:
         # Roll back if more than one thread state was unexpectedly modified.
-        set_async_exc(ctypes.c_ulong(main_tid), None)
+        set_async_exc(ctypes.c_ulong(main_tid), ctypes.py_object())
     return False
 
 

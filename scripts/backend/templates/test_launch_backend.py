@@ -389,6 +389,40 @@ class WindowsShutdownWatcherTests(unittest.TestCase):
         inject_mock.assert_called_once_with()
         interrupt_main_mock.assert_not_called()
 
+    def test_inject_main_thread_keyboard_interrupt_rollback_passes_null_py_object(
+        self,
+    ) -> None:
+        calls: list[tuple[object, object]] = []
+
+        class FakeSetAsyncExc:
+            def __init__(self, result: int) -> None:
+                self.argtypes = None
+                self.restype = None
+                self._result = result
+
+            def __call__(self, tid: object, exc: object) -> int:
+                calls.append((tid, exc))
+                return self._result if len(calls) == 1 else 0
+
+        fake_set_async_exc = FakeSetAsyncExc(result=2)
+        with mock.patch.object(
+            launch_backend.ctypes.pythonapi,
+            "PyThreadState_SetAsyncExc",
+            fake_set_async_exc,
+        ):
+            injected = launch_backend._inject_main_thread_keyboard_interrupt()
+
+        self.assertFalse(injected)
+        self.assertEqual(len(calls), 2)
+        self.assertIs(calls[0][1].value, KeyboardInterrupt)
+        rollback_exc = calls[1][1]
+        self.assertIsInstance(rollback_exc, launch_backend.ctypes.py_object)
+        self.assertIsNone(
+            launch_backend.ctypes.c_void_p.from_buffer(rollback_exc).value
+        )
+        with self.assertRaises(ValueError):
+            _ = rollback_exc.value
+
     def test_start_windows_shutdown_watcher_pops_env_var_and_main_catches_early_interrupt(
         self,
     ) -> None:
