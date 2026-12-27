@@ -85,14 +85,36 @@ jobs:
             exit 0
           fi
 
-          mapfile -d '' test_files < <(find scripts -type f -name 'test_*.py' -print0 | sort -z)
-          if [ "${#test_files[@]}" -eq 0 ]; then
+          mapfile -d '' test_dirs < <(
+            find scripts -type f -name 'test_*.py' -printf '%h\0' | sort -zu
+          )
+          if [ "${#test_dirs[@]}" -eq 0 ]; then
             echo "No Python script tests found (test_*.py), skip."
             exit 0
           fi
 
-          echo "Running Python script tests:"
-          for file in "${test_files[@]}"; do
-            echo "  - ${file}"
+          for dir in "${test_dirs[@]}"; do
+            echo "Running Python script tests in ${dir}:"
+            python3 -m unittest discover -s "${dir}" -t "${dir}" -p 'test_*.py'
           done
-          python3 -m unittest "${test_files[@]}"
+
+      - name: Run Windows SSL launcher tests with real truststore/urllib3/requests
+        run: |
+          set -euo pipefail
+          venv_dir="${RUNNER_TEMP:-/tmp}/launcher-ssl-tests-venv"
+          python3 -m venv "${venv_dir}"
+          "${venv_dir}/bin/python" -m pip install --disable-pip-version-check --no-input \
+            'truststore>=0.10.0,<0.11' requests urllib3 certifi
+          "${venv_dir}/bin/python" - <<'PY'
+          import sys
+          import unittest
+
+          suite = unittest.defaultTestLoader.discover(
+              "scripts/backend/templates",
+              pattern="test_launch_backend.py",
+              top_level_dir="scripts/backend/templates",
+          )
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.skipped:
+              sys.exit(1)
+          PY

@@ -135,6 +135,7 @@ _ORIGINAL_TRUSTSTORE_LOAD_DEFAULT_CERTS = None
 _TRUSTSTORE_INJECTED = False
 _TRUSTSTORE_LOAD_DEFAULT_CERTS_GUARDED = False
 _DEFERRED_SSL_IMPORT_HOOK: object | None = None
+_WARNED_INVALID_SSL_CERT_ENVS: set[tuple[str, str]] = set()
 _SSL_DISPATCH_STATE = threading.local()
 _SSL_SNAPSHOT_ATTRS = (
     "SSLContext",
@@ -148,6 +149,8 @@ _TRUSTSTORE_PATCHED_ATTRS = (
     "load_verify_locations",
     "wrap_socket",
     "wrap_bio",
+    "get_ca_certs",
+    "cert_store_stats",
 )
 
 
@@ -165,12 +168,41 @@ def _force_original_ssl_context():
         _SSL_DISPATCH_STATE.force_original_depth = depth
 
 
+def _resolve_existing_ssl_cert_env(
+    env_name: str,
+    validator: object,
+    kind_label: str,
+) -> str | None:
+    raw_value = os.environ.get(env_name)
+    if not raw_value:
+        return None
+    stripped = raw_value.strip()
+    candidates = [raw_value]
+    if stripped and stripped != raw_value:
+        candidates.append(stripped)
+    for candidate in candidates:
+        try:
+            if validator(candidate):  # type: ignore[operator]
+                return candidate
+        except (OSError, ValueError):
+            continue
+    warn_key = (env_name, raw_value)
+    if warn_key not in _WARNED_INVALID_SSL_CERT_ENVS:
+        _WARNED_INVALID_SSL_CERT_ENVS.add(warn_key)
+        _warn_ssl_context(
+            f"ignoring {env_name}={raw_value!r} because the {kind_label} does not exist; "
+            "falling back to default certificate verification"
+        )
+    return None
+
+
 def _get_explicit_ssl_cert_env() -> tuple[str | None, str | None]:
     # OpenSSL reads SSL_CERT_FILE and SSL_CERT_DIR from the process environment
-    # independently of Python's -E / -I (ignore_environment) flags.
-    # Preserve exact non-empty values (including leading/trailing whitespace).
-    cafile = os.environ.get("SSL_CERT_FILE") or None
-    capath = os.environ.get("SSL_CERT_DIR") or None
+    # independently of Python's -E / -I (ignore_environment) flags, and
+    # ssl.get_default_verify_paths() ignores nonexistent paths instead of
+    # crashing context construction or producing an empty CA store.
+    cafile = _resolve_existing_ssl_cert_env("SSL_CERT_FILE", os.path.isfile, "file")
+    capath = _resolve_existing_ssl_cert_env("SSL_CERT_DIR", os.path.isdir, "directory")
     return cafile, capath
 
 
@@ -179,14 +211,57 @@ def _has_explicit_ssl_cert_env() -> bool:
     return cafile is not None or capath is not None
 
 
+def _wrap_truststore_stdlib_delegated_method(
+    ctx_cls: object,
+    method_name: str,
+    *,
+    warn_if_missing: bool = True,
+) -> None:
+    orig_method = getattr(ctx_cls, method_name, None)
+    if not callable(orig_method):
+        if warn_if_missing:
+            _warn_ssl_context(
+                f"truststore.SSLContext.{method_name} is missing or not callable; "
+                "explicit CA isolation on direct truststore contexts may be degraded"
+            )
+        return
+    if getattr(orig_method, "_astrbot_windows_explicit_ca_guard", None) is True:
+        return
+
+    @functools.wraps(orig_method)
+    def guarded_method(self: object, *args: object, **kwargs: object) -> object:
+        ctx_lock = getattr(self, "_ctx_lock", None)
+        with ctx_lock if ctx_lock is not None else contextlib.nullcontext():
+            use_stdlib = bool(getattr(self, "_astrbot_use_stdlib_verify", False))
+            inner_ctx = getattr(self, "_ctx", None) if use_stdlib else None
+        if use_stdlib:
+            inner_method = (
+                getattr(inner_ctx, method_name, None)
+                if inner_ctx is not None
+                else None
+            )
+            if callable(inner_method):
+                return inner_method(*args, **kwargs)
+            _warn_ssl_context(
+                f"truststore.SSLContext._ctx.{method_name} is unavailable after "
+                f"load_verify_locations(); falling back to truststore {method_name}"
+            )
+        return orig_method(self, *args, **kwargs)
+
+    setattr(guarded_method, "_astrbot_windows_explicit_ca_guard", True)
+    setattr(guarded_method, "_astrbot_original_callable", orig_method)
+    setattr(ctx_cls, method_name, guarded_method)
+
+
 def _patch_truststore_ssl_context_methods(truststore_module: object) -> None:
     """Guard truststore.SSLContext on Windows:
     1. Skip SERVER_AUTH load_default_certs() so callers never enter CPython's
        Windows OpenSSL system-store loader (Applink crash #130).
     2. If a caller explicitly configures CA roots via load_verify_locations()
        on a truststore.SSLContext after construction, switch that instance's
-       wrap_socket()/wrap_bio() back to its underlying stdlib OpenSSL context
-       so Windows system roots are not consulted ahead of the caller's bundle.
+       wrap_socket()/wrap_bio()/get_ca_certs()/cert_store_stats() back to its
+       underlying stdlib OpenSSL context so Windows system roots are not
+       consulted ahead of the caller's bundle.
     """
     global _ORIGINAL_TRUSTSTORE_LOAD_DEFAULT_CERTS
     global _TRUSTSTORE_LOAD_DEFAULT_CERTS_GUARDED
@@ -287,77 +362,10 @@ def _patch_truststore_ssl_context_methods(truststore_module: object) -> None:
         )
         setattr(ctx_cls, "load_verify_locations", guarded_load_verify_locations)
 
-    orig_wrap_socket = getattr(ctx_cls, "wrap_socket", None)
-    if not callable(orig_wrap_socket):
-        _warn_ssl_context(
-            "truststore.SSLContext.wrap_socket is missing or not callable; "
-            "explicit CA isolation on direct truststore contexts may be degraded"
-        )
-    elif (
-        getattr(orig_wrap_socket, "_astrbot_windows_explicit_ca_guard", None)
-        is not True
-    ):
-
-        @functools.wraps(orig_wrap_socket)
-        def guarded_wrap_socket(
-            self: object, *args: object, **kwargs: object
-        ) -> object:
-            ctx_lock = getattr(self, "_ctx_lock", None)
-            with ctx_lock if ctx_lock is not None else contextlib.nullcontext():
-                use_stdlib = bool(getattr(self, "_astrbot_use_stdlib_verify", False))
-                inner_ctx = getattr(self, "_ctx", None) if use_stdlib else None
-            if use_stdlib:
-                inner_wrap = (
-                    getattr(inner_ctx, "wrap_socket", None)
-                    if inner_ctx is not None
-                    else None
-                )
-                if callable(inner_wrap):
-                    return inner_wrap(*args, **kwargs)
-                _warn_ssl_context(
-                    "truststore.SSLContext._ctx.wrap_socket is unavailable after "
-                    "load_verify_locations(); falling back to truststore wrap_socket"
-                )
-            return orig_wrap_socket(self, *args, **kwargs)
-
-        setattr(guarded_wrap_socket, "_astrbot_windows_explicit_ca_guard", True)
-        setattr(guarded_wrap_socket, "_astrbot_original_callable", orig_wrap_socket)
-        setattr(ctx_cls, "wrap_socket", guarded_wrap_socket)
-
-    orig_wrap_bio = getattr(ctx_cls, "wrap_bio", None)
-    if not callable(orig_wrap_bio):
-        _warn_ssl_context(
-            "truststore.SSLContext.wrap_bio is missing or not callable; "
-            "explicit CA isolation on direct truststore contexts may be degraded"
-        )
-    elif (
-        getattr(orig_wrap_bio, "_astrbot_windows_explicit_ca_guard", None)
-        is not True
-    ):
-
-        @functools.wraps(orig_wrap_bio)
-        def guarded_wrap_bio(self: object, *args: object, **kwargs: object) -> object:
-            ctx_lock = getattr(self, "_ctx_lock", None)
-            with ctx_lock if ctx_lock is not None else contextlib.nullcontext():
-                use_stdlib = bool(getattr(self, "_astrbot_use_stdlib_verify", False))
-                inner_ctx = getattr(self, "_ctx", None) if use_stdlib else None
-            if use_stdlib:
-                inner_wrap = (
-                    getattr(inner_ctx, "wrap_bio", None)
-                    if inner_ctx is not None
-                    else None
-                )
-                if callable(inner_wrap):
-                    return inner_wrap(*args, **kwargs)
-                _warn_ssl_context(
-                    "truststore.SSLContext._ctx.wrap_bio is unavailable after "
-                    "load_verify_locations(); falling back to truststore wrap_bio"
-                )
-            return orig_wrap_bio(self, *args, **kwargs)
-
-        setattr(guarded_wrap_bio, "_astrbot_windows_explicit_ca_guard", True)
-        setattr(guarded_wrap_bio, "_astrbot_original_callable", orig_wrap_bio)
-        setattr(ctx_cls, "wrap_bio", guarded_wrap_bio)
+    _wrap_truststore_stdlib_delegated_method(ctx_cls, "wrap_socket", warn_if_missing=True)
+    _wrap_truststore_stdlib_delegated_method(ctx_cls, "wrap_bio", warn_if_missing=True)
+    _wrap_truststore_stdlib_delegated_method(ctx_cls, "get_ca_certs", warn_if_missing=False)
+    _wrap_truststore_stdlib_delegated_method(ctx_cls, "cert_store_stats", warn_if_missing=False)
 
 
 def _is_requests_preloaded_ssl_context(ssl_context: object) -> bool:

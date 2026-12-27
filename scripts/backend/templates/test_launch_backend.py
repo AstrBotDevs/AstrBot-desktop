@@ -173,6 +173,7 @@ class StartupHeartbeatTests(unittest.TestCase):
                     )
 
             launch_backend._remove_deferred_ssl_import_hook()
+            launch_backend._WARNED_INVALID_SSL_CERT_ENVS.clear()
             launch_backend._ORIGINAL_SSL_CONTEXT = None
             launch_backend._ORIGINAL_CREATE_DEFAULT_CONTEXT = None
             launch_backend._ORIGINAL_CREATE_DEFAULT_HTTPS_CONTEXT = None
@@ -183,6 +184,7 @@ class StartupHeartbeatTests(unittest.TestCase):
 
         self.addCleanup(restore_ssl_state)
         launch_backend._remove_deferred_ssl_import_hook()
+        launch_backend._WARNED_INVALID_SSL_CERT_ENVS.clear()
         launch_backend._ORIGINAL_SSL_CONTEXT = None
         launch_backend._ORIGINAL_CREATE_DEFAULT_CONTEXT = None
         launch_backend._ORIGINAL_CREATE_DEFAULT_HTTPS_CONTEXT = None
@@ -586,75 +588,270 @@ class StartupHeartbeatTests(unittest.TestCase):
         )
 
     def test_windows_ssl_context_skips_truststore_when_ssl_cert_env_set(self) -> None:
-        for env_patch, expected_cafile, expected_capath in (
-            (
-                {"SSL_CERT_FILE": "custom-bundle.pem", "SSL_CERT_DIR": ""},
-                "custom-bundle.pem",
-                None,
-            ),
-            (
-                {"SSL_CERT_FILE": "", "SSL_CERT_DIR": "/custom/certs"},
-                None,
-                "/custom/certs",
-            ),
-            (
-                {"SSL_CERT_FILE": "custom-bundle.pem", "SSL_CERT_DIR": "/custom/certs"},
-                "custom-bundle.pem",
-                "/custom/certs",
-            ),
-            (
-                {"SSL_CERT_FILE": "  custom-bundle.pem  ", "SSL_CERT_DIR": ""},
-                "  custom-bundle.pem  ",
-                None,
-            ),
-            (
-                {"SSL_CERT_FILE": "", "SSL_CERT_DIR": "  /custom/certs  "},
-                None,
-                "  /custom/certs  ",
-            ),
-        ):
-            with self.subTest(env_patch=env_patch):
-                launch_backend._ORIGINAL_SSL_CONTEXT = None
-                launch_backend._ORIGINAL_CREATE_DEFAULT_CONTEXT = None
-                launch_backend._TRUSTSTORE_INJECTED = False
-                sentinel_context = mock.Mock(spec=ssl.SSLContext)
-                original_create_default_context = mock.Mock(
-                    return_value=sentinel_context
-                )
-                fake_truststore = mock.Mock()
-                fake_certifi = mock.Mock()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ca_file = Path(temp_dir) / "custom-bundle.pem"
+            ca_file.write_text(TEST_CA_PEM, encoding="ascii")
+            ca_dir = Path(temp_dir) / "certs"
+            ca_dir.mkdir()
 
-                with mock.patch.object(launch_backend.sys, "platform", "win32"):
-                    with mock.patch.dict(
-                        launch_backend.os.environ, env_patch, clear=False
-                    ):
-                        with mock.patch.object(
-                            launch_backend.ssl,
-                            "create_default_context",
-                            original_create_default_context,
+            for env_patch, expected_cafile, expected_capath in (
+                (
+                    {"SSL_CERT_FILE": str(ca_file), "SSL_CERT_DIR": ""},
+                    str(ca_file),
+                    None,
+                ),
+                (
+                    {"SSL_CERT_FILE": "", "SSL_CERT_DIR": str(ca_dir)},
+                    None,
+                    str(ca_dir),
+                ),
+                (
+                    {"SSL_CERT_FILE": str(ca_file), "SSL_CERT_DIR": str(ca_dir)},
+                    str(ca_file),
+                    str(ca_dir),
+                ),
+                (
+                    {"SSL_CERT_FILE": f"  {ca_file}  ", "SSL_CERT_DIR": ""},
+                    str(ca_file),
+                    None,
+                ),
+                (
+                    {"SSL_CERT_FILE": "", "SSL_CERT_DIR": f"  {ca_dir}  "},
+                    None,
+                    str(ca_dir),
+                ),
+            ):
+                with self.subTest(env_patch=env_patch):
+                    launch_backend._ORIGINAL_SSL_CONTEXT = None
+                    launch_backend._ORIGINAL_CREATE_DEFAULT_CONTEXT = None
+                    launch_backend._TRUSTSTORE_INJECTED = False
+                    launch_backend._WARNED_INVALID_SSL_CERT_ENVS.clear()
+                    sentinel_context = mock.Mock(spec=ssl.SSLContext)
+                    original_create_default_context = mock.Mock(
+                        return_value=sentinel_context
+                    )
+                    fake_truststore = mock.Mock()
+                    fake_certifi = mock.Mock()
+
+                    with mock.patch.object(launch_backend.sys, "platform", "win32"):
+                        with mock.patch.dict(
+                            launch_backend.os.environ, env_patch, clear=False
                         ):
-                            with mock.patch.dict(
-                                "sys.modules",
-                                {
-                                    "truststore": fake_truststore,
-                                    "certifi": fake_certifi,
-                                },
+                            with mock.patch.object(
+                                launch_backend.ssl,
+                                "create_default_context",
+                                original_create_default_context,
                             ):
-                                launch_backend.configure_windows_safe_default_ssl_context()
-                                patched_context = (
-                                    launch_backend.ssl.create_default_context()
-                                )
+                                with mock.patch.dict(
+                                    "sys.modules",
+                                    {
+                                        "truststore": fake_truststore,
+                                        "certifi": fake_certifi,
+                                    },
+                                ):
+                                    launch_backend.configure_windows_safe_default_ssl_context()
+                                    patched_context = (
+                                        launch_backend.ssl.create_default_context()
+                                    )
 
-                fake_truststore.inject_into_ssl.assert_not_called()
-                self.assertFalse(launch_backend._TRUSTSTORE_INJECTED)
-                self.assertIs(patched_context, sentinel_context)
-                original_create_default_context.assert_called_once_with(
-                    ssl.Purpose.SERVER_AUTH,
-                    cafile=expected_cafile,
-                    capath=expected_capath,
-                    cadata=None,
-                )
-                fake_certifi.where.assert_not_called()
+                    fake_truststore.inject_into_ssl.assert_not_called()
+                    self.assertFalse(launch_backend._TRUSTSTORE_INJECTED)
+                    self.assertIs(patched_context, sentinel_context)
+                    original_create_default_context.assert_called_once_with(
+                        ssl.Purpose.SERVER_AUTH,
+                        cafile=expected_cafile,
+                        capath=expected_capath,
+                        cadata=None,
+                    )
+                    fake_certifi.where.assert_not_called()
+
+    def test_windows_ssl_context_ignores_nonexistent_or_whitespace_ssl_cert_env_with_warning(
+        self,
+    ) -> None:
+        orig_ssl_context = ssl.SSLContext
+
+        class FakeTruststoreSSLContext(orig_ssl_context):
+            def __init__(self, protocol: object = ssl.PROTOCOL_TLS_CLIENT) -> None:
+                self._protocol = protocol
+
+            def load_default_certs(
+                self, purpose: ssl.Purpose = ssl.Purpose.SERVER_AUTH
+            ) -> None:
+                return None
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            valid_ca_file = Path(temp_dir) / "valid-ca.pem"
+            valid_ca_file.write_text(TEST_CA_PEM, encoding="ascii")
+            missing_ca_file = str(Path(temp_dir) / "nonexistent-ca.pem")
+            missing_ca_dir = str(Path(temp_dir) / "nonexistent-certs")
+
+            # 1. Stale/whitespace SSL_CERT_FILE and stale SSL_CERT_DIR do not crash
+            #    startup or context creation, warn once per unique invalid value,
+            #    and fall back to truststore.
+            for env_patch, expected_warning in (
+                (
+                    {"SSL_CERT_FILE": missing_ca_file, "SSL_CERT_DIR": ""},
+                    f"ignoring SSL_CERT_FILE={missing_ca_file!r} because the file does not exist",
+                ),
+                (
+                    {"SSL_CERT_FILE": "   ", "SSL_CERT_DIR": ""},
+                    "ignoring SSL_CERT_FILE='   ' because the file does not exist",
+                ),
+                (
+                    {"SSL_CERT_FILE": temp_dir, "SSL_CERT_DIR": ""},
+                    f"ignoring SSL_CERT_FILE={temp_dir!r} because the file does not exist",
+                ),
+                (
+                    {"SSL_CERT_FILE": "", "SSL_CERT_DIR": missing_ca_dir},
+                    f"ignoring SSL_CERT_DIR={missing_ca_dir!r} because the directory does not exist",
+                ),
+                (
+                    {"SSL_CERT_FILE": "", "SSL_CERT_DIR": str(valid_ca_file)},
+                    f"ignoring SSL_CERT_DIR={str(valid_ca_file)!r} because the directory does not exist",
+                ),
+            ):
+                with self.subTest(case="truststore_startup", env_patch=env_patch):
+                    ssl.SSLContext = orig_ssl_context
+                    ssl.create_default_context = (
+                        launch_backend._ORIGINAL_CREATE_DEFAULT_CONTEXT
+                        or ssl.create_default_context
+                    )
+                    ssl._create_default_https_context = ssl.create_default_context
+                    launch_backend._remove_deferred_ssl_import_hook()
+                    launch_backend._WARNED_INVALID_SSL_CERT_ENVS.clear()
+                    launch_backend._ORIGINAL_SSL_CONTEXT = None
+                    launch_backend._ORIGINAL_CREATE_DEFAULT_CONTEXT = None
+                    launch_backend._ORIGINAL_CREATE_DEFAULT_HTTPS_CONTEXT = None
+                    launch_backend._TRUSTSTORE_INJECTED = False
+                    launch_backend._TRUSTSTORE_LOAD_DEFAULT_CERTS_GUARDED = False
+
+                    fake_truststore = types.SimpleNamespace(
+                        SSLContext=FakeTruststoreSSLContext,
+                        inject_into_ssl=mock.Mock(
+                            side_effect=lambda: setattr(
+                                launch_backend.ssl, "SSLContext", FakeTruststoreSSLContext
+                            )
+                        ),
+                    )
+                    stderr_buf = io.StringIO()
+                    with (
+                        mock.patch.object(launch_backend.sys, "platform", "win32"),
+                        mock.patch.dict(
+                            launch_backend.os.environ, env_patch, clear=False
+                        ),
+                        mock.patch.dict(
+                            "sys.modules",
+                            {"truststore": fake_truststore, "certifi": None},
+                        ),
+                        mock.patch.object(
+                            orig_ssl_context,
+                            "load_default_certs",
+                            autospec=True,
+                            return_value=None,
+                        ) as load_default_spy,
+                        contextlib.redirect_stderr(stderr_buf),
+                    ):
+                        launch_backend.configure_windows_safe_default_ssl_context()
+                        ctx1 = ssl.create_default_context()
+                        ctx2 = ssl.create_default_context()
+                        https_conn = http.client.HTTPSConnection("localhost")
+
+                    self.assertTrue(launch_backend._TRUSTSTORE_INJECTED)
+                    self.assertIs(type(ctx1), FakeTruststoreSSLContext)
+                    self.assertIs(type(ctx2), FakeTruststoreSSLContext)
+                    self.assertIs(type(https_conn._context), FakeTruststoreSSLContext)
+                    load_default_spy.assert_not_called()
+                    stderr_text = stderr_buf.getvalue()
+                    self.assertIn(expected_warning, stderr_text)
+                    self.assertEqual(stderr_text.count(expected_warning), 1)
+
+            # 2. Without truststore, stale SSL_CERT_FILE/SSL_CERT_DIR fall back cleanly
+            #    to certifi (non-empty CA store, no FileNotFoundError and no 0-CA context).
+            ssl.SSLContext = orig_ssl_context
+            ssl.create_default_context = (
+                launch_backend._ORIGINAL_CREATE_DEFAULT_CONTEXT
+                or ssl.create_default_context
+            )
+            ssl._create_default_https_context = ssl.create_default_context
+            launch_backend._remove_deferred_ssl_import_hook()
+            launch_backend._WARNED_INVALID_SSL_CERT_ENVS.clear()
+            launch_backend._ORIGINAL_SSL_CONTEXT = None
+            launch_backend._ORIGINAL_CREATE_DEFAULT_CONTEXT = None
+            launch_backend._ORIGINAL_CREATE_DEFAULT_HTTPS_CONTEXT = None
+            launch_backend._TRUSTSTORE_INJECTED = False
+            launch_backend._TRUSTSTORE_LOAD_DEFAULT_CERTS_GUARDED = False
+
+            fake_certifi = mock.Mock()
+            fake_certifi.where.return_value = str(valid_ca_file)
+            stderr_certifi = io.StringIO()
+            with (
+                mock.patch.object(launch_backend.sys, "platform", "win32"),
+                mock.patch.dict(
+                    launch_backend.os.environ,
+                    {"SSL_CERT_FILE": missing_ca_file, "SSL_CERT_DIR": missing_ca_dir},
+                    clear=False,
+                ),
+                mock.patch.dict(
+                    "sys.modules", {"truststore": None, "certifi": fake_certifi}
+                ),
+                mock.patch.object(
+                    orig_ssl_context,
+                    "load_default_certs",
+                    autospec=True,
+                    return_value=None,
+                ) as load_default_spy,
+                contextlib.redirect_stderr(stderr_certifi),
+            ):
+                launch_backend.configure_windows_safe_default_ssl_context()
+                certifi_ctx = ssl.create_default_context()
+                direct_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                direct_ctx.load_default_certs()
+
+            self.assertFalse(launch_backend._TRUSTSTORE_INJECTED)
+            self.assertEqual(certifi_ctx.cert_store_stats()["x509_ca"], 1)
+            self.assertEqual(direct_ctx.cert_store_stats()["x509_ca"], 1)
+            load_default_spy.assert_not_called()
+            self.assertIn("ignoring SSL_CERT_FILE=", stderr_certifi.getvalue())
+            self.assertIn("ignoring SSL_CERT_DIR=", stderr_certifi.getvalue())
+
+            # 3. Mixed valid SSL_CERT_FILE + nonexistent SSL_CERT_DIR warns on the bad dir
+            #    and still loads the valid CA file cleanly.
+            ssl.SSLContext = orig_ssl_context
+            ssl.create_default_context = (
+                launch_backend._ORIGINAL_CREATE_DEFAULT_CONTEXT
+                or ssl.create_default_context
+            )
+            ssl._create_default_https_context = ssl.create_default_context
+            launch_backend._remove_deferred_ssl_import_hook()
+            launch_backend._WARNED_INVALID_SSL_CERT_ENVS.clear()
+            launch_backend._ORIGINAL_SSL_CONTEXT = None
+            launch_backend._ORIGINAL_CREATE_DEFAULT_CONTEXT = None
+            launch_backend._ORIGINAL_CREATE_DEFAULT_HTTPS_CONTEXT = None
+            launch_backend._TRUSTSTORE_INJECTED = False
+            launch_backend._TRUSTSTORE_LOAD_DEFAULT_CERTS_GUARDED = False
+
+            stderr_mixed = io.StringIO()
+            with (
+                mock.patch.object(launch_backend.sys, "platform", "win32"),
+                mock.patch.dict(
+                    launch_backend.os.environ,
+                    {
+                        "SSL_CERT_FILE": str(valid_ca_file),
+                        "SSL_CERT_DIR": missing_ca_dir,
+                    },
+                    clear=False,
+                ),
+                mock.patch.dict(
+                    "sys.modules", {"truststore": None, "certifi": None}
+                ),
+                contextlib.redirect_stderr(stderr_mixed),
+            ):
+                launch_backend.configure_windows_safe_default_ssl_context()
+                mixed_ctx = ssl.create_default_context()
+
+            self.assertEqual(mixed_ctx.cert_store_stats()["x509_ca"], 1)
+            self.assertIn("ignoring SSL_CERT_DIR=", stderr_mixed.getvalue())
+            self.assertNotIn("ignoring SSL_CERT_FILE=", stderr_mixed.getvalue())
 
     def test_windows_ssl_context_falls_back_to_certifi_when_truststore_fails(
         self,
@@ -929,6 +1126,12 @@ class StartupHeartbeatTests(unittest.TestCase):
             def wrap_bio(self, *args: object, **kwargs: object) -> object:
                 return None
 
+            def get_ca_certs(self, binary_form: bool = False) -> list[object]:
+                return []
+
+            def cert_store_stats(self) -> dict[str, int]:
+                return {}
+
         orig_ts_attrs = {
             attr: getattr(FakeTruststoreSSLContext, attr)
             for attr in launch_backend._TRUSTSTORE_PATCHED_ATTRS
@@ -1048,72 +1251,88 @@ class StartupHeartbeatTests(unittest.TestCase):
         )
 
     def test_windows_ssl_context_certifi_fallback_respects_ssl_cert_env(self) -> None:
-        for env_key, env_val, expected_cafile, expected_capath in (
-            ("SSL_CERT_FILE", "custom-bundle.pem", "custom-bundle.pem", None),
-            ("SSL_CERT_DIR", "/custom/certs", None, "/custom/certs"),
-        ):
-            with self.subTest(env_key=env_key):
-                launch_backend._ORIGINAL_CREATE_DEFAULT_CONTEXT = None
-                launch_backend._TRUSTSTORE_INJECTED = False
-                sentinel_context = mock.Mock(spec=ssl.SSLContext)
-                original_create_default_context = mock.Mock(
-                    return_value=sentinel_context
-                )
-                fake_certifi = mock.Mock()
-                env_patch = {"SSL_CERT_FILE": "", "SSL_CERT_DIR": "", env_key: env_val}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ca_file = Path(temp_dir) / "custom-bundle.pem"
+            ca_file.write_text(TEST_CA_PEM, encoding="ascii")
+            ca_dir = Path(temp_dir) / "certs"
+            ca_dir.mkdir()
 
-                with mock.patch.object(launch_backend.sys, "platform", "win32"):
-                    with mock.patch.dict(
-                        launch_backend.os.environ, env_patch, clear=False
-                    ):
-                        with mock.patch.object(
-                            launch_backend.ssl,
-                            "create_default_context",
-                            original_create_default_context,
+            for env_key, env_val, expected_cafile, expected_capath in (
+                ("SSL_CERT_FILE", str(ca_file), str(ca_file), None),
+                ("SSL_CERT_DIR", str(ca_dir), None, str(ca_dir)),
+            ):
+                with self.subTest(env_key=env_key):
+                    launch_backend._ORIGINAL_CREATE_DEFAULT_CONTEXT = None
+                    launch_backend._TRUSTSTORE_INJECTED = False
+                    sentinel_context = mock.Mock(spec=ssl.SSLContext)
+                    original_create_default_context = mock.Mock(
+                        return_value=sentinel_context
+                    )
+                    fake_certifi = mock.Mock()
+                    env_patch = {
+                        "SSL_CERT_FILE": "",
+                        "SSL_CERT_DIR": "",
+                        env_key: env_val,
+                    }
+
+                    with mock.patch.object(launch_backend.sys, "platform", "win32"):
+                        with mock.patch.dict(
+                            launch_backend.os.environ, env_patch, clear=False
                         ):
-                            with mock.patch.dict(
-                                "sys.modules",
-                                {"truststore": None, "certifi": fake_certifi},
+                            with mock.patch.object(
+                                launch_backend.ssl,
+                                "create_default_context",
+                                original_create_default_context,
                             ):
-                                launch_backend.configure_windows_safe_default_ssl_context()
-                                patched_context = (
-                                    launch_backend.ssl.create_default_context()
-                                )
+                                with mock.patch.dict(
+                                    "sys.modules",
+                                    {"truststore": None, "certifi": fake_certifi},
+                                ):
+                                    launch_backend.configure_windows_safe_default_ssl_context()
+                                    patched_context = (
+                                        launch_backend.ssl.create_default_context()
+                                    )
 
-                self.assertIs(patched_context, sentinel_context)
-                original_create_default_context.assert_called_once_with(
-                    ssl.Purpose.SERVER_AUTH,
-                    cafile=expected_cafile,
-                    capath=expected_capath,
-                    cadata=None,
-                )
-                fake_certifi.where.assert_not_called()
+                    self.assertIs(patched_context, sentinel_context)
+                    original_create_default_context.assert_called_once_with(
+                        ssl.Purpose.SERVER_AUTH,
+                        cafile=expected_cafile,
+                        capath=expected_capath,
+                        cadata=None,
+                    )
+                    fake_certifi.where.assert_not_called()
 
     def test_windows_ssl_context_forwards_ssl_cert_env_without_certifi(self) -> None:
         sentinel_context = mock.Mock(spec=ssl.SSLContext)
         original_create_default_context = mock.Mock(return_value=sentinel_context)
 
-        with mock.patch.object(launch_backend.sys, "platform", "win32"):
-            with mock.patch.dict(
-                launch_backend.os.environ,
-                {"SSL_CERT_FILE": "corp-ca.pem", "SSL_CERT_DIR": ""},
-                clear=False,
-            ):
-                with mock.patch.object(
-                    launch_backend.ssl,
-                    "create_default_context",
-                    original_create_default_context,
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ca_file = Path(temp_dir) / "corp-ca.pem"
+            ca_file.write_text(TEST_CA_PEM, encoding="ascii")
+
+            with mock.patch.object(launch_backend.sys, "platform", "win32"):
+                with mock.patch.dict(
+                    launch_backend.os.environ,
+                    {"SSL_CERT_FILE": str(ca_file), "SSL_CERT_DIR": ""},
+                    clear=False,
                 ):
-                    with mock.patch.dict(
-                        "sys.modules", {"truststore": None, "certifi": None}
+                    with mock.patch.object(
+                        launch_backend.ssl,
+                        "create_default_context",
+                        original_create_default_context,
                     ):
-                        launch_backend.configure_windows_safe_default_ssl_context()
-                        patched_context = launch_backend.ssl.create_default_context()
+                        with mock.patch.dict(
+                            "sys.modules", {"truststore": None, "certifi": None}
+                        ):
+                            launch_backend.configure_windows_safe_default_ssl_context()
+                            patched_context = (
+                                launch_backend.ssl.create_default_context()
+                            )
 
         self.assertIs(patched_context, sentinel_context)
         original_create_default_context.assert_called_once_with(
             ssl.Purpose.SERVER_AUTH,
-            cafile="corp-ca.pem",
+            cafile=str(ca_file),
             capath=None,
             cadata=None,
         )
@@ -1126,32 +1345,39 @@ class StartupHeartbeatTests(unittest.TestCase):
         fake_certifi.where.return_value = "certifi.pem"
         isolated_flags = types.SimpleNamespace(ignore_environment=1, isolated=1)
 
-        with mock.patch.object(launch_backend.sys, "platform", "win32"):
-            with mock.patch.object(launch_backend.sys, "flags", isolated_flags):
-                with mock.patch.dict(
-                    launch_backend.os.environ,
-                    {"SSL_CERT_FILE": "isolated-ca.pem", "SSL_CERT_DIR": ""},
-                    clear=False,
-                ):
-                    with mock.patch.object(
-                        launch_backend.ssl,
-                        "create_default_context",
-                        original_create_default_context,
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ca_file = Path(temp_dir) / "isolated-ca.pem"
+            ca_file.write_text(TEST_CA_PEM, encoding="ascii")
+
+            with mock.patch.object(launch_backend.sys, "platform", "win32"):
+                with mock.patch.object(launch_backend.sys, "flags", isolated_flags):
+                    with mock.patch.dict(
+                        launch_backend.os.environ,
+                        {"SSL_CERT_FILE": str(ca_file), "SSL_CERT_DIR": ""},
+                        clear=False,
                     ):
-                        with mock.patch.dict(
-                            "sys.modules",
-                            {"truststore": fake_truststore, "certifi": fake_certifi},
+                        with mock.patch.object(
+                            launch_backend.ssl,
+                            "create_default_context",
+                            original_create_default_context,
                         ):
-                            launch_backend.configure_windows_safe_default_ssl_context()
-                            patched_context = (
-                                launch_backend.ssl.create_default_context()
-                            )
+                            with mock.patch.dict(
+                                "sys.modules",
+                                {
+                                    "truststore": fake_truststore,
+                                    "certifi": fake_certifi,
+                                },
+                            ):
+                                launch_backend.configure_windows_safe_default_ssl_context()
+                                patched_context = (
+                                    launch_backend.ssl.create_default_context()
+                                )
 
         fake_truststore.inject_into_ssl.assert_not_called()
         self.assertIs(patched_context, sentinel_context)
         original_create_default_context.assert_called_once_with(
             ssl.Purpose.SERVER_AUTH,
-            cafile="isolated-ca.pem",
+            cafile=str(ca_file),
             capath=None,
             cadata=None,
         )
@@ -1328,6 +1554,12 @@ class StartupHeartbeatTests(unittest.TestCase):
                 stdlib_wrap_bio_calls.append((self, incoming, outgoing, kwargs))
                 return ("stdlib-bio", self)
 
+            def get_ca_certs(self, binary_form: bool = False) -> list[object]:
+                return [{"binary_form": binary_form, "loaded": len(self.loaded_verify)}]
+
+            def cert_store_stats(self) -> dict[str, int]:
+                return {"x509_ca": len(self.loaded_verify)}
+
         class FakeTruststoreSSLContext(orig_ssl_context):
             def __init__(self, protocol: object = ssl.PROTOCOL_TLS_CLIENT) -> None:
                 self._ctx = FakeInnerStdlibContext(protocol)
@@ -1357,6 +1589,12 @@ class StartupHeartbeatTests(unittest.TestCase):
             ) -> object:
                 truststore_wrap_bio_calls.append((self, incoming, outgoing, kwargs))
                 return ("truststore-bio", self)
+
+            def get_ca_certs(self, binary_form: bool = False) -> list[object]:
+                raise NotImplementedError()
+
+            def cert_store_stats(self) -> dict[str, int]:
+                raise NotImplementedError()
 
         captured_contexts: list[tuple[str, object]] = []
         fake_urllib3_ssl = types.SimpleNamespace(SSLContext=orig_ssl_context)
@@ -1550,7 +1788,13 @@ class StartupHeartbeatTests(unittest.TestCase):
                 )
 
                 direct_custom_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                with self.assertRaises(NotImplementedError):
+                    direct_custom_ctx.cert_store_stats()
+                with self.assertRaises(NotImplementedError):
+                    direct_custom_ctx.get_ca_certs()
                 direct_custom_ctx.load_verify_locations(cafile=str(ca_file))
+                custom_ca_certs = direct_custom_ctx.get_ca_certs(binary_form=True)
+                custom_store_stats = direct_custom_ctx.cert_store_stats()
                 custom_sock_result = direct_custom_ctx.wrap_socket(
                     "sock-custom", server_hostname="example.test"
                 )
@@ -1586,6 +1830,8 @@ class StartupHeartbeatTests(unittest.TestCase):
         self.assertEqual(default_bio_result[0], "truststore-bio")
         self.assertEqual(custom_sock_result[0], "stdlib-sock")
         self.assertEqual(custom_bio_result[0], "stdlib-bio")
+        self.assertEqual(custom_ca_certs, [{"binary_form": True, "loaded": 1}])
+        self.assertEqual(custom_store_stats, {"x509_ca": 1})
         self.assertIs(direct_custom_ctx._ctx.sslsocket_class, ssl.SSLSocket)
         self.assertIs(direct_custom_ctx._ctx.sslobject_class, ssl.SSLObject)
         self.assertEqual(len(truststore_wrap_socket_calls), 1)
@@ -2365,12 +2611,19 @@ class StartupHeartbeatTests(unittest.TestCase):
                 self.assertNotIn("CERT_NONE", spy_missing_cert.cert_reqs_history)
 
                 # 4. Direct truststore.SSLContext + load_verify_locations() bypasses
-                #    truststore._api._verify_peercerts at wrap_socket() / wrap_bio().
+                #    truststore._api._verify_peercerts at wrap_socket() / wrap_bio()
+                #    and delegates get_ca_certs() / cert_store_stats() to _ctx.
                 direct_custom_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
                 self.assertIs(type(direct_custom_ctx), truststore.SSLContext)
+                with self.assertRaises(NotImplementedError):
+                    direct_custom_ctx.cert_store_stats()
+                with self.assertRaises(NotImplementedError):
+                    direct_custom_ctx.get_ca_certs()
                 direct_custom_ctx.load_verify_locations(cafile=str(ca_file))
                 self.assertIs(direct_custom_ctx._ctx.sslsocket_class, ssl.SSLSocket)
                 self.assertIs(direct_custom_ctx._ctx.sslobject_class, ssl.SSLObject)
+                self.assertEqual(direct_custom_ctx.cert_store_stats()["x509_ca"], 1)
+                self.assertEqual(len(direct_custom_ctx.get_ca_certs()), 1)
                 bio_in = ssl.MemoryBIO()
                 bio_out = ssl.MemoryBIO()
                 wrapped_bio = direct_custom_ctx.wrap_bio(
@@ -2378,6 +2631,22 @@ class StartupHeartbeatTests(unittest.TestCase):
                 )
                 self.assertIs(type(wrapped_bio), ssl.SSLObject)
                 self.assertIs(type(wrapped_bio.context), orig_ssl_context)
+
+                # 5. Post-injection stale/nonexistent SSL_CERT_FILE does not crash
+                #    ssl.create_default_context() and stays on truststore.
+                stale_file = str(Path(temp_dir) / "stale-nonexistent.pem")
+                stderr_stale = io.StringIO()
+                with (
+                    mock.patch.dict(
+                        launch_backend.os.environ,
+                        {"SSL_CERT_FILE": stale_file, "SSL_CERT_DIR": ""},
+                        clear=False,
+                    ),
+                    contextlib.redirect_stderr(stderr_stale),
+                ):
+                    stale_env_ctx = ssl.create_default_context()
+                self.assertIs(type(stale_env_ctx), truststore.SSLContext)
+                self.assertIn("ignoring SSL_CERT_FILE=", stderr_stale.getvalue())
 
         self.assertIs(type(default_urllib3_ctx), truststore.SSLContext)
         self.assertIs(type(requests_default_ctx), truststore.SSLContext)
