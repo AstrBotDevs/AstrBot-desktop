@@ -2,6 +2,7 @@ import builtins
 import contextlib
 import http.client
 import importlib.util
+import socket
 import ssl
 import sys
 import tempfile
@@ -12,6 +13,7 @@ from unittest import mock
 
 _HAS_REAL_TRUSTSTORE = importlib.util.find_spec("truststore") is not None
 _HAS_REAL_URLLIB3 = importlib.util.find_spec("urllib3") is not None
+_HAS_REAL_REQUESTS = importlib.util.find_spec("requests") is not None
 
 # Minimal synthetic self-signed public CA certificate (CN=AstrBot Test CA) for
 # real OpenSSL load_verify_locations tests without external package dependencies.
@@ -48,10 +50,40 @@ class StartupHeartbeatTests(unittest.TestCase):
             if urllib3_ssl is not None
             else launch_backend._UNSET
         )
+        saved_urllib3_ssl_wrap_socket = (
+            getattr(urllib3_ssl, "ssl_wrap_socket", launch_backend._UNSET)
+            if urllib3_ssl is not None
+            else launch_backend._UNSET
+        )
+        urllib3_conn = sys.modules.get("urllib3.connection")
+        saved_urllib3_conn_match = (
+            getattr(
+                urllib3_conn,
+                "_ssl_wrap_socket_and_match_hostname",
+                launch_backend._UNSET,
+            )
+            if urllib3_conn is not None
+            else launch_backend._UNSET
+        )
+        saved_urllib3_conn_wrap = (
+            getattr(urllib3_conn, "ssl_wrap_socket", launch_backend._UNSET)
+            if urllib3_conn is not None
+            else launch_backend._UNSET
+        )
         requests_adapters = sys.modules.get("requests.adapters")
         saved_requests_preloaded = (
             getattr(requests_adapters, "_preloaded_ssl_context", launch_backend._UNSET)
             if requests_adapters is not None
+            else launch_backend._UNSET
+        )
+        requests_http_adapter = (
+            getattr(requests_adapters, "HTTPAdapter", None)
+            if requests_adapters is not None
+            else None
+        )
+        saved_requests_cert_verify = (
+            getattr(requests_http_adapter, "cert_verify", launch_backend._UNSET)
+            if requests_http_adapter is not None
             else launch_backend._UNSET
         )
         truststore_mod = sys.modules.get("truststore")
@@ -60,10 +92,13 @@ class StartupHeartbeatTests(unittest.TestCase):
             if truststore_mod is not None
             else None
         )
-        saved_truststore_load = (
-            getattr(truststore_ctx_cls, "load_default_certs", launch_backend._UNSET)
+        saved_truststore_ctx_attrs = (
+            {
+                attr: getattr(truststore_ctx_cls, attr, launch_backend._UNSET)
+                for attr in launch_backend._TRUSTSTORE_PATCHED_ATTRS
+            }
             if truststore_ctx_cls is not None
-            else launch_backend._UNSET
+            else {}
         )
 
         def restore_ssl_state() -> None:
@@ -79,6 +114,23 @@ class StartupHeartbeatTests(unittest.TestCase):
                 setattr(cur_urllib3_ssl, "SSLContext", saved_urllib3_ssl_context)
             elif cur_urllib3_ssl is not None and hasattr(cur_urllib3_ssl, "SSLContext"):
                 setattr(cur_urllib3_ssl, "SSLContext", saved_ssl_attrs["SSLContext"])
+            if cur_urllib3_ssl is not None:
+                launch_backend._restore_or_unwrap_attr(
+                    cur_urllib3_ssl, "ssl_wrap_socket", saved_urllib3_ssl_wrap_socket
+                )
+
+            cur_urllib3_conn = sys.modules.get("urllib3.connection")
+            if cur_urllib3_conn is not None:
+                launch_backend._restore_or_unwrap_attr(
+                    cur_urllib3_conn,
+                    "_ssl_wrap_socket_and_match_hostname",
+                    saved_urllib3_conn_match,
+                )
+                launch_backend._restore_or_unwrap_attr(
+                    cur_urllib3_conn,
+                    "ssl_wrap_socket",
+                    saved_urllib3_conn_wrap,
+                )
 
             cur_requests_adapters = sys.modules.get("requests.adapters")
             if (
@@ -90,6 +142,17 @@ class StartupHeartbeatTests(unittest.TestCase):
                     "_preloaded_ssl_context",
                     saved_requests_preloaded,
                 )
+            cur_requests_http_adapter = (
+                getattr(cur_requests_adapters, "HTTPAdapter", None)
+                if cur_requests_adapters is not None
+                else None
+            )
+            if cur_requests_http_adapter is not None:
+                launch_backend._restore_or_unwrap_attr(
+                    cur_requests_http_adapter,
+                    "cert_verify",
+                    saved_requests_cert_verify,
+                )
 
             cur_truststore_mod = sys.modules.get("truststore")
             cur_truststore_ctx_cls = (
@@ -97,15 +160,14 @@ class StartupHeartbeatTests(unittest.TestCase):
                 if cur_truststore_mod is not None
                 else None
             )
-            if (
-                cur_truststore_ctx_cls is not None
-                and saved_truststore_load is not launch_backend._UNSET
-            ):
-                setattr(
-                    cur_truststore_ctx_cls,
-                    "load_default_certs",
-                    saved_truststore_load,
-                )
+            if cur_truststore_ctx_cls is not None:
+                for attr in launch_backend._TRUSTSTORE_PATCHED_ATTRS:
+                    saved_val = saved_truststore_ctx_attrs.get(
+                        attr, launch_backend._UNSET
+                    )
+                    launch_backend._restore_or_unwrap_attr(
+                        cur_truststore_ctx_cls, attr, saved_val
+                    )
 
             launch_backend._ORIGINAL_SSL_CONTEXT = None
             launch_backend._ORIGINAL_CREATE_DEFAULT_CONTEXT = None
@@ -842,15 +904,59 @@ class StartupHeartbeatTests(unittest.TestCase):
             ) -> None:
                 return None
 
-        orig_ts_load_default_certs = FakeTruststoreSSLContext.load_default_certs
-        late_urllib3_ssl = types.SimpleNamespace(SSLContext=FakeTruststoreSSLContext)
+            def load_verify_locations(
+                self,
+                cafile: object = None,
+                capath: object = None,
+                cadata: object = None,
+            ) -> None:
+                return None
+
+            def wrap_socket(self, *args: object, **kwargs: object) -> object:
+                return None
+
+            def wrap_bio(self, *args: object, **kwargs: object) -> object:
+                return None
+
+        orig_ts_attrs = {
+            attr: getattr(FakeTruststoreSSLContext, attr)
+            for attr in launch_backend._TRUSTSTORE_PATCHED_ATTRS
+        }
+
+        def orig_late_wrap_socket(
+            sock: object, *, ca_certs: object = None, ssl_context: object = None
+        ) -> object:
+            return None
+
+        def orig_late_match_hostname(
+            sock: object, *, ca_certs: object = None, ssl_context: object = None
+        ) -> object:
+            return None
+
+        late_urllib3_ssl = types.SimpleNamespace(
+            SSLContext=FakeTruststoreSSLContext,
+            ssl_wrap_socket=orig_late_wrap_socket,
+        )
+        late_urllib3_conn = types.SimpleNamespace(
+            _ssl_wrap_socket_and_match_hostname=orig_late_match_hostname,
+            ssl_wrap_socket=orig_late_wrap_socket,
+        )
+        class FakeLateHTTPAdapter:
+            def cert_verify(
+                self, conn: object, url: str, verify: object, cert: object
+            ) -> None:
+                return None
+
+        orig_late_cert_verify = FakeLateHTTPAdapter.cert_verify
         late_requests_adapters = types.SimpleNamespace(
-            _preloaded_ssl_context=FakeTruststoreSSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            _preloaded_ssl_context=FakeTruststoreSSLContext(ssl.PROTOCOL_TLS_CLIENT),
+            HTTPAdapter=FakeLateHTTPAdapter,
         )
 
         def inject_that_loads_consumers() -> None:
             launch_backend.ssl.SSLContext = FakeTruststoreSSLContext
             launch_backend.sys.modules["urllib3.util.ssl_"] = late_urllib3_ssl
+            launch_backend.sys.modules["urllib3.connection"] = late_urllib3_conn
             launch_backend.sys.modules["requests.adapters"] = late_requests_adapters
 
         fake_truststore = types.SimpleNamespace(
@@ -861,6 +967,11 @@ class StartupHeartbeatTests(unittest.TestCase):
         original_create_default_context = mock.Mock(return_value=sentinel_context)
         fake_certifi = mock.Mock()
         fake_certifi.where.return_value = "certifi.pem"
+        real_patch_requests = launch_backend._patch_requests_default_verify_wrapper
+
+        def failing_patch_requests() -> None:
+            real_patch_requests()
+            raise RuntimeError("requests cert_verify install failed")
 
         with mock.patch.object(launch_backend.sys, "platform", "win32"):
             with mock.patch.dict(
@@ -878,14 +989,15 @@ class StartupHeartbeatTests(unittest.TestCase):
                     ):
                         with mock.patch.object(
                             launch_backend,
-                            "_install_client_only_ssl_context",
-                            side_effect=RuntimeError("wrapper install failed"),
+                            "_patch_requests_default_verify_wrapper",
+                            side_effect=failing_patch_requests,
                         ):
                             with mock.patch.dict(
                                 "sys.modules",
                                 {"truststore": fake_truststore, "certifi": fake_certifi},
                             ):
                                 launch_backend.sys.modules.pop("urllib3.util.ssl_", None)
+                                launch_backend.sys.modules.pop("urllib3.connection", None)
                                 launch_backend.sys.modules.pop("requests.adapters", None)
                                 launch_backend.configure_windows_safe_default_ssl_context()
                                 fallback_ssl_context = launch_backend.ssl.SSLContext
@@ -904,12 +1016,18 @@ class StartupHeartbeatTests(unittest.TestCase):
         self.assertIsNone(launch_backend._ORIGINAL_TRUSTSTORE_LOAD_DEFAULT_CERTS)
         self.assertIs(type(server_ctx), orig_ssl_context)
         self.assertIs(late_urllib3_ssl.SSLContext, fallback_ssl_context)
+        self.assertIs(late_urllib3_ssl.ssl_wrap_socket, orig_late_wrap_socket)
+        self.assertIs(
+            late_urllib3_conn._ssl_wrap_socket_and_match_hostname,
+            orig_late_match_hostname,
+        )
+        self.assertIs(late_urllib3_conn.ssl_wrap_socket, orig_late_wrap_socket)
+        self.assertIs(FakeLateHTTPAdapter.cert_verify, orig_late_cert_verify)
         self.assertIsInstance(urllib3_client_ctx, orig_ssl_context)
         self.assertNotIsInstance(urllib3_client_ctx, FakeTruststoreSSLContext)
         self.assertIsNone(late_requests_adapters._preloaded_ssl_context)
-        self.assertIs(
-            FakeTruststoreSSLContext.load_default_certs, orig_ts_load_default_certs
-        )
+        for attr, orig_val in orig_ts_attrs.items():
+            self.assertIs(getattr(FakeTruststoreSSLContext, attr), orig_val)
         self.assertIs(patched_context, sentinel_context)
         original_create_default_context.assert_called_once_with(
             ssl.Purpose.SERVER_AUTH,
@@ -1148,11 +1266,15 @@ class StartupHeartbeatTests(unittest.TestCase):
         import truststore
 
         orig_ssl_context = ssl.SSLContext
-        saved_ts_load = truststore.SSLContext.load_default_certs
+        saved_ts_attrs = {
+            attr: getattr(truststore.SSLContext, attr)
+            for attr in launch_backend._TRUSTSTORE_PATCHED_ATTRS
+        }
 
         def cleanup_real_truststore() -> None:
             truststore.extract_from_ssl()
-            truststore.SSLContext.load_default_certs = saved_ts_load
+            for attr, value in saved_ts_attrs.items():
+                setattr(truststore.SSLContext, attr, value)
 
         self.addCleanup(cleanup_real_truststore)
 
@@ -1160,6 +1282,769 @@ class StartupHeartbeatTests(unittest.TestCase):
             orig_ssl_context=orig_ssl_context,
             expected_truststore_cls=truststore.SSLContext,
         )
+
+    def test_windows_ssl_context_urllib3_explicit_ca_wrapper_and_load_verify_locations_guard(
+        self,
+    ) -> None:
+        orig_ssl_context = ssl.SSLContext
+        truststore_wrap_socket_calls: list[object] = []
+        truststore_wrap_bio_calls: list[object] = []
+        stdlib_wrap_socket_calls: list[object] = []
+        stdlib_wrap_bio_calls: list[object] = []
+
+        class FakeInnerStdlibContext:
+            def __init__(self, protocol: object = ssl.PROTOCOL_TLS_CLIENT) -> None:
+                self.protocol = protocol
+                self.sslsocket_class = object()
+                self.sslobject_class = object()
+                self.loaded_verify: list[tuple[object, object, object]] = []
+
+            def load_verify_locations(
+                self,
+                cafile: object = None,
+                capath: object = None,
+                cadata: object = None,
+            ) -> None:
+                self.loaded_verify.append((cafile, capath, cadata))
+
+            def wrap_socket(self, sock: object, **kwargs: object) -> object:
+                stdlib_wrap_socket_calls.append((self, sock, kwargs))
+                return ("stdlib-sock", self)
+
+            def wrap_bio(
+                self, incoming: object, outgoing: object, **kwargs: object
+            ) -> object:
+                stdlib_wrap_bio_calls.append((self, incoming, outgoing, kwargs))
+                return ("stdlib-bio", self)
+
+        class FakeTruststoreSSLContext(orig_ssl_context):
+            def __init__(self, protocol: object = ssl.PROTOCOL_TLS_CLIENT) -> None:
+                self._ctx = FakeInnerStdlibContext(protocol)
+                self._ctx_lock = launch_backend.threading.RLock()
+
+            def load_default_certs(
+                self, purpose: ssl.Purpose = ssl.Purpose.SERVER_AUTH
+            ) -> None:
+                return None
+
+            def load_verify_locations(
+                self,
+                cafile: object = None,
+                capath: object = None,
+                cadata: object = None,
+            ) -> None:
+                self._ctx.load_verify_locations(
+                    cafile=cafile, capath=capath, cadata=cadata
+                )
+
+            def wrap_socket(self, sock: object, **kwargs: object) -> object:
+                truststore_wrap_socket_calls.append((self, sock, kwargs))
+                return ("truststore-sock", self)
+
+            def wrap_bio(
+                self, incoming: object, outgoing: object, **kwargs: object
+            ) -> object:
+                truststore_wrap_bio_calls.append((self, incoming, outgoing, kwargs))
+                return ("truststore-bio", self)
+
+        captured_contexts: list[tuple[str, object]] = []
+        fake_urllib3_ssl = types.SimpleNamespace(SSLContext=orig_ssl_context)
+
+        def fake_ssl_wrap_socket(
+            sock: object,
+            keyfile: object = None,
+            certfile: object = None,
+            cert_reqs: object = None,
+            ca_certs: object = None,
+            server_hostname: object = None,
+            ssl_version: object = None,
+            ciphers: object = None,
+            ssl_context: object = None,
+            ca_cert_dir: object = None,
+            key_password: object = None,
+            ca_cert_data: object = None,
+            tls_in_tls: bool = False,
+        ) -> object:
+            ctx = ssl_context or fake_urllib3_ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            if ca_certs or ca_cert_dir or ca_cert_data:
+                ctx.load_verify_locations(ca_certs, ca_cert_dir, ca_cert_data)
+            captured_contexts.append(("ssl_wrap_socket", ctx))
+            return ctx
+
+        fake_urllib3_ssl.ssl_wrap_socket = fake_ssl_wrap_socket
+
+        def fake_ssl_wrap_and_match(
+            sock: object,
+            *,
+            ca_certs: object = None,
+            ca_cert_dir: object = None,
+            ca_cert_data: object = None,
+            ssl_context: object = None,
+        ) -> object:
+            ctx = ssl_context or fake_urllib3_ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            if ca_certs or ca_cert_dir or ca_cert_data:
+                ctx.load_verify_locations(ca_certs, ca_cert_dir, ca_cert_data)
+            captured_contexts.append(("match_hostname", ctx))
+            return ctx
+
+        fake_urllib3_conn = types.SimpleNamespace(
+            _ssl_wrap_socket_and_match_hostname=fake_ssl_wrap_and_match,
+            ssl_wrap_socket=fake_ssl_wrap_socket,
+        )
+
+        class FakeHTTPAdapter:
+            def cert_verify(
+                self, conn: object, url: str, verify: object, cert: object
+            ) -> None:
+                if url.lower().startswith("https") and verify:
+                    conn.cert_reqs = "CERT_REQUIRED"  # type: ignore[attr-defined]
+                    conn.ca_certs = (  # type: ignore[attr-defined]
+                        "default-certifi.pem" if verify is True else verify
+                    )
+                    conn.ca_cert_dir = None  # type: ignore[attr-defined]
+                else:
+                    conn.cert_reqs = "CERT_NONE"  # type: ignore[attr-defined]
+                    conn.ca_certs = None  # type: ignore[attr-defined]
+                    conn.ca_cert_dir = None  # type: ignore[attr-defined]
+                if cert:
+                    cert_file = cert[0] if isinstance(cert, tuple) else cert
+                    key_file = cert[1] if isinstance(cert, tuple) else None
+                    if cert_file == "/nonexistent/client.pem":
+                        raise OSError(f"missing cert: {cert_file}")
+                    conn.cert_file = cert_file  # type: ignore[attr-defined]
+                    conn.key_file = key_file  # type: ignore[attr-defined]
+
+        class SpyConn:
+            def __init__(self, initial_cert_reqs: object = "CERT_REQUIRED") -> None:
+                self._cert_reqs = initial_cert_reqs
+                self.cert_reqs_history: list[object] = []
+                self.ca_certs: object = "stale-ca.pem"
+                self.ca_cert_dir: object = "/stale/dir"
+                self.cert_file: object = None
+                self.key_file: object = None
+
+            @property
+            def cert_reqs(self) -> object:
+                return self._cert_reqs
+
+            @cert_reqs.setter
+            def cert_reqs(self, value: object) -> None:
+                self.cert_reqs_history.append(value)
+                self._cert_reqs = value
+
+        fake_requests_adapters = types.SimpleNamespace(HTTPAdapter=FakeHTTPAdapter)
+
+        def fake_inject_into_ssl() -> None:
+            launch_backend.ssl.SSLContext = FakeTruststoreSSLContext
+            fake_urllib3_ssl.SSLContext = FakeTruststoreSSLContext
+
+        fake_truststore = types.SimpleNamespace(
+            SSLContext=FakeTruststoreSSLContext,
+            inject_into_ssl=mock.Mock(side_effect=fake_inject_into_ssl),
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ca_file = Path(temp_dir) / "test-ca.pem"
+            ca_file.write_text(TEST_CA_PEM, encoding="ascii")
+
+            with (
+                mock.patch.object(launch_backend.sys, "platform", "win32"),
+                mock.patch.dict(
+                    launch_backend.os.environ,
+                    {"SSL_CERT_FILE": "", "SSL_CERT_DIR": ""},
+                    clear=False,
+                ),
+                mock.patch.dict(
+                    "sys.modules",
+                    {
+                        "truststore": fake_truststore,
+                        "certifi": None,
+                        "urllib3": types.SimpleNamespace(),
+                        "urllib3.util.ssl_": fake_urllib3_ssl,
+                        "urllib3.connection": fake_urllib3_conn,
+                        "requests": types.SimpleNamespace(),
+                        "requests.adapters": fake_requests_adapters,
+                    },
+                ),
+            ):
+                launch_backend.configure_windows_safe_default_ssl_context()
+
+                # 1. Default urllib3 connection (no explicit CA) keeps truststore.
+                default_ctx = fake_urllib3_conn._ssl_wrap_socket_and_match_hostname(
+                    object()
+                )
+                # 2. Explicit ca_certs / ca_cert_dir / ca_cert_data stay on original stdlib SSLContext.
+                ca_file_ctx = fake_urllib3_conn._ssl_wrap_socket_and_match_hostname(
+                    object(), ca_certs=str(ca_file)
+                )
+                ca_dir_ctx = fake_urllib3_conn._ssl_wrap_socket_and_match_hostname(
+                    object(), ca_cert_dir=temp_dir
+                )
+                ca_data_ctx = fake_urllib3_conn._ssl_wrap_socket_and_match_hostname(
+                    object(), ca_cert_data=TEST_CA_PEM
+                )
+                # 3. Direct urllib3.util.ssl_.ssl_wrap_socket positional and keyword calls.
+                pos_ca_ctx = fake_urllib3_ssl.ssl_wrap_socket(
+                    object(), None, None, None, str(ca_file)
+                )
+                default_wrap_ctx = fake_urllib3_ssl.ssl_wrap_socket(object())
+
+                # 4. Requests HTTPAdapter.cert_verify keeps verify=True (including mTLS
+                #    client cert) on truststore (no DEFAULT_CA_BUNDLE_PATH), never writes
+                #    CERT_NONE to the live shared conn (even with valid or missing cert),
+                #    and still populates conn.ca_certs for explicit string verify=<path>.
+                adapter = FakeHTTPAdapter()
+                conn_default_no_cert = SpyConn()
+                adapter.cert_verify(
+                    conn_default_no_cert,
+                    "https://example.test/",
+                    True,
+                    None,
+                )
+                conn_default = SpyConn()
+                adapter.cert_verify(
+                    conn_default,
+                    "https://example.test/",
+                    True,
+                    ("client.pem", "client.key"),
+                )
+                conn_missing_cert = SpyConn()
+                with self.assertRaises(OSError):
+                    adapter.cert_verify(
+                        conn_missing_cert,
+                        "https://example.test/",
+                        True,
+                        "/nonexistent/client.pem",
+                    )
+                conn_explicit = SpyConn()
+                adapter.cert_verify(
+                    conn_explicit,
+                    "https://example.test/",
+                    "default-certifi.pem",
+                    None,
+                )
+                conn_unverified = SpyConn()
+                adapter.cert_verify(
+                    conn_unverified, "https://example.test/", False, None
+                )
+
+                # 5. Direct SSLContext(PROTOCOL_TLS_CLIENT) + load_verify_locations()
+                #    switches wrap_socket()/wrap_bio() back to its underlying stdlib _ctx.
+                direct_default_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                default_sock_result = direct_default_ctx.wrap_socket(
+                    "sock-default", server_hostname="example.test"
+                )
+                default_bio_result = direct_default_ctx.wrap_bio(
+                    "in-default", "out-default", server_hostname="example.test"
+                )
+
+                direct_custom_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                direct_custom_ctx.load_verify_locations(cafile=str(ca_file))
+                custom_sock_result = direct_custom_ctx.wrap_socket(
+                    "sock-custom", server_hostname="example.test"
+                )
+                custom_bio_result = direct_custom_ctx.wrap_bio(
+                    "in-custom", "out-custom", server_hostname="example.test"
+                )
+
+        self.assertIs(type(default_ctx), FakeTruststoreSSLContext)
+        self.assertIs(type(default_wrap_ctx), FakeTruststoreSSLContext)
+        self.assertEqual(conn_default_no_cert.cert_reqs, "CERT_REQUIRED")
+        self.assertNotIn("CERT_NONE", conn_default_no_cert.cert_reqs_history)
+        self.assertIsNone(conn_default_no_cert.ca_certs)
+        self.assertIsNone(conn_default_no_cert.ca_cert_dir)
+        self.assertEqual(conn_default.cert_reqs, "CERT_REQUIRED")
+        self.assertNotIn("CERT_NONE", conn_default.cert_reqs_history)
+        self.assertIsNone(conn_default.ca_certs)
+        self.assertIsNone(conn_default.ca_cert_dir)
+        self.assertEqual(conn_default.cert_file, "client.pem")
+        self.assertEqual(conn_default.key_file, "client.key")
+        self.assertEqual(conn_missing_cert.cert_reqs, "CERT_REQUIRED")
+        self.assertNotIn("CERT_NONE", conn_missing_cert.cert_reqs_history)
+        self.assertEqual(conn_explicit.cert_reqs, "CERT_REQUIRED")
+        self.assertEqual(conn_explicit.ca_certs, "default-certifi.pem")
+        self.assertEqual(conn_unverified.cert_reqs, "CERT_NONE")
+        self.assertIsNone(conn_unverified.ca_certs)
+        for explicit_ctx in (ca_file_ctx, ca_dir_ctx, ca_data_ctx, pos_ca_ctx):
+            self.assertIs(type(explicit_ctx), orig_ssl_context)
+            self.assertNotIsInstance(explicit_ctx, FakeTruststoreSSLContext)
+        for loaded_ctx in (ca_file_ctx, ca_data_ctx, pos_ca_ctx):
+            self.assertEqual(loaded_ctx.cert_store_stats()["x509_ca"], 1)
+
+        self.assertEqual(default_sock_result[0], "truststore-sock")
+        self.assertEqual(default_bio_result[0], "truststore-bio")
+        self.assertEqual(custom_sock_result[0], "stdlib-sock")
+        self.assertEqual(custom_bio_result[0], "stdlib-bio")
+        self.assertIs(direct_custom_ctx._ctx.sslsocket_class, ssl.SSLSocket)
+        self.assertIs(direct_custom_ctx._ctx.sslobject_class, ssl.SSLObject)
+        self.assertEqual(len(truststore_wrap_socket_calls), 1)
+        self.assertEqual(len(truststore_wrap_bio_calls), 1)
+        self.assertEqual(len(stdlib_wrap_socket_calls), 1)
+        self.assertEqual(len(stdlib_wrap_bio_calls), 1)
+
+    def test_windows_ssl_context_requests_232_preloaded_context_not_poisoned_by_transient_env(
+        self,
+    ) -> None:
+        orig_ssl_context = ssl.SSLContext
+        preloaded_load_verify_calls: list[tuple[object, object, object]] = []
+
+        class FakeInnerStdlibContext:
+            def __init__(self, protocol: object = ssl.PROTOCOL_TLS_CLIENT) -> None:
+                self.protocol = protocol
+                self.sslsocket_class = object()
+                self.sslobject_class = object()
+
+            def load_verify_locations(
+                self,
+                cafile: object = None,
+                capath: object = None,
+                cadata: object = None,
+            ) -> None:
+                preloaded_load_verify_calls.append((cafile, capath, cadata))
+
+            def wrap_socket(self, sock: object, **kwargs: object) -> object:
+                return ("stdlib-sock", self)
+
+            def wrap_bio(
+                self, incoming: object, outgoing: object, **kwargs: object
+            ) -> object:
+                return ("stdlib-bio", self)
+
+        class FakeTruststoreSSLContext(orig_ssl_context):
+            def __init__(self, protocol: object = ssl.PROTOCOL_TLS_CLIENT) -> None:
+                self._ctx = FakeInnerStdlibContext(protocol)
+                self._ctx_lock = launch_backend.threading.RLock()
+
+            def load_default_certs(
+                self, purpose: ssl.Purpose = ssl.Purpose.SERVER_AUTH
+            ) -> None:
+                return None
+
+            def load_verify_locations(
+                self,
+                cafile: object = None,
+                capath: object = None,
+                cadata: object = None,
+            ) -> None:
+                self._ctx.load_verify_locations(
+                    cafile=cafile, capath=capath, cadata=cadata
+                )
+
+            def wrap_socket(self, sock: object, **kwargs: object) -> object:
+                return ("truststore-sock", self)
+
+            def wrap_bio(
+                self, incoming: object, outgoing: object, **kwargs: object
+            ) -> object:
+                return ("truststore-bio", self)
+
+        fake_urllib3_ssl = types.SimpleNamespace(SSLContext=orig_ssl_context)
+
+        def fake_ssl_wrap_and_match(
+            sock: object,
+            *,
+            ca_certs: object = None,
+            ca_cert_dir: object = None,
+            ca_cert_data: object = None,
+            ssl_context: object = None,
+        ) -> object:
+            ctx = ssl_context or fake_urllib3_ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            if ca_certs or ca_cert_dir or ca_cert_data:
+                ctx.load_verify_locations(ca_certs, ca_cert_dir, ca_cert_data)
+            return ctx
+
+        fake_urllib3_ssl.ssl_wrap_socket = fake_ssl_wrap_and_match
+        fake_urllib3_conn = types.SimpleNamespace(
+            _ssl_wrap_socket_and_match_hostname=fake_ssl_wrap_and_match,
+            ssl_wrap_socket=fake_ssl_wrap_and_match,
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ca_file = Path(temp_dir) / "default-certifi.pem"
+            ca_file.write_text(TEST_CA_PEM, encoding="ascii")
+
+            class FakeRequests232Adapter:
+                def cert_verify(
+                    self, conn: object, url: str, verify: object, cert: object
+                ) -> None:
+                    if url.lower().startswith("https") and verify:
+                        conn.cert_reqs = "CERT_REQUIRED"  # type: ignore[attr-defined]
+                        conn.ca_certs = str(ca_file) if verify is True else verify  # type: ignore[attr-defined]
+                        conn.ca_cert_dir = None  # type: ignore[attr-defined]
+                    else:
+                        conn.cert_reqs = "CERT_NONE"  # type: ignore[attr-defined]
+                        conn.ca_certs = None  # type: ignore[attr-defined]
+                        conn.ca_cert_dir = None  # type: ignore[attr-defined]
+
+            fake_requests_adapters = types.SimpleNamespace(
+                HTTPAdapter=FakeRequests232Adapter,
+                _preloaded_ssl_context=None,
+            )
+
+            def fake_inject_into_ssl() -> None:
+                launch_backend.ssl.SSLContext = FakeTruststoreSSLContext
+                fake_urllib3_ssl.SSLContext = FakeTruststoreSSLContext
+                fake_requests_adapters._preloaded_ssl_context = (
+                    FakeTruststoreSSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                )
+
+            fake_truststore = types.SimpleNamespace(
+                SSLContext=FakeTruststoreSSLContext,
+                inject_into_ssl=mock.Mock(side_effect=fake_inject_into_ssl),
+            )
+
+            with (
+                mock.patch.object(launch_backend.sys, "platform", "win32"),
+                mock.patch.dict(
+                    launch_backend.os.environ,
+                    {"SSL_CERT_FILE": "", "SSL_CERT_DIR": ""},
+                    clear=False,
+                ),
+                mock.patch.dict(
+                    "sys.modules",
+                    {
+                        "truststore": fake_truststore,
+                        "certifi": None,
+                        "urllib3": types.SimpleNamespace(),
+                        "urllib3.util.ssl_": fake_urllib3_ssl,
+                        "urllib3.connection": fake_urllib3_conn,
+                        "requests": types.SimpleNamespace(),
+                        "requests.adapters": fake_requests_adapters,
+                    },
+                ),
+            ):
+                launch_backend.configure_windows_safe_default_ssl_context()
+                preloaded = fake_requests_adapters._preloaded_ssl_context
+                orig_sslsocket_cls = preloaded._ctx.sslsocket_class
+                adapter = FakeRequests232Adapter()
+
+                # 1. Transient post-injection SSL_CERT_FILE causes Requests 2.32 to pass
+                #    both _preloaded_ssl_context and conn.ca_certs = DEFAULT_CA_BUNDLE_PATH.
+                with mock.patch.dict(
+                    launch_backend.os.environ,
+                    {"SSL_CERT_FILE": str(ca_file)},
+                    clear=False,
+                ):
+                    conn_during_env = types.SimpleNamespace()
+                    adapter.cert_verify(
+                        conn_during_env, "https://example.test/", True, None
+                    )
+                    ctx_during_env = (
+                        fake_urllib3_conn._ssl_wrap_socket_and_match_hostname(
+                            object(),
+                            ca_certs=conn_during_env.ca_certs,
+                            ssl_context=preloaded,
+                        )
+                    )
+
+                # 2. Once SSL_CERT_FILE is cleared, future verify=True requests must keep
+                #    using the unpoisoned _preloaded_ssl_context (truststore).
+                conn_after_env = types.SimpleNamespace()
+                adapter.cert_verify(conn_after_env, "https://example.test/", True, None)
+                ctx_after_env = fake_urllib3_conn._ssl_wrap_socket_and_match_hostname(
+                    object(),
+                    ca_certs=conn_after_env.ca_certs,
+                    ssl_context=preloaded,
+                )
+                wrap_after = ctx_after_env.wrap_socket(
+                    "sock-after", server_hostname="example.test"
+                )
+
+        self.assertIs(type(ctx_during_env), orig_ssl_context)
+        self.assertNotIsInstance(ctx_during_env, FakeTruststoreSSLContext)
+        self.assertEqual(ctx_during_env.cert_store_stats()["x509_ca"], 1)
+        self.assertEqual(preloaded_load_verify_calls, [])
+        self.assertFalse(getattr(preloaded, "_astrbot_use_stdlib_verify", False))
+        self.assertIs(preloaded._ctx.sslsocket_class, orig_sslsocket_cls)
+        self.assertIs(ctx_after_env, preloaded)
+        self.assertEqual(wrap_after[0], "truststore-sock")
+
+    def test_windows_ssl_context_urllib3_patch_does_not_import_connection_when_urllib3_absent(
+        self,
+    ) -> None:
+        fake_urllib3_ssl = types.SimpleNamespace(
+            SSLContext=ssl.SSLContext,
+            ssl_wrap_socket=lambda sock, *, ca_certs=None, ssl_context=None: None,
+        )
+        real_import = builtins.__import__
+        imported_names: list[str] = []
+
+        def spy_import(
+            name: str,
+            globals_dict: object = None,
+            locals_dict: object = None,
+            fromlist: tuple[str, ...] = (),
+            level: int = 0,
+        ) -> object:
+            imported_names.append(name)
+            return real_import(name, globals_dict, locals_dict, fromlist, level)
+
+        with mock.patch.dict(
+            "sys.modules", {"urllib3.util.ssl_": fake_urllib3_ssl}, clear=False
+        ):
+            launch_backend.sys.modules.pop("urllib3", None)
+            launch_backend.sys.modules.pop("urllib3.connection", None)
+            with mock.patch.object(builtins, "__import__", side_effect=spy_import):
+                launch_backend._patch_urllib3_explicit_ca_wrappers()
+
+        self.assertNotIn("urllib3.connection", imported_names)
+        self.assertTrue(
+            getattr(
+                fake_urllib3_ssl.ssl_wrap_socket,
+                "_astrbot_windows_explicit_ca_guard",
+                False,
+            )
+        )
+
+    @unittest.skipUnless(
+        _HAS_REAL_TRUSTSTORE and _HAS_REAL_URLLIB3 and _HAS_REAL_REQUESTS,
+        "truststore, urllib3, and requests are required",
+    )
+    def test_windows_ssl_context_real_requests_and_urllib3_socket_wrap_isolation(
+        self,
+    ) -> None:
+        import certifi
+        import requests
+        import requests.adapters as requests_adapters
+        import requests.sessions as requests_sessions
+        import truststore
+        import urllib3
+        import urllib3.connection as urllib3_conn
+        import urllib3.util.ssl_ as urllib3_ssl
+
+        orig_ssl_context = ssl.SSLContext
+        saved_ts_attrs = {
+            attr: getattr(truststore.SSLContext, attr)
+            for attr in launch_backend._TRUSTSTORE_PATCHED_ATTRS
+        }
+        saved_urllib3_ssl_context = urllib3_ssl.SSLContext
+        saved_urllib3_wrap = urllib3_ssl.ssl_wrap_socket
+        saved_conn_match = urllib3_conn._ssl_wrap_socket_and_match_hostname
+        saved_conn_wrap = urllib3_conn.ssl_wrap_socket
+        saved_requests_cert_verify = requests_adapters.HTTPAdapter.cert_verify
+
+        def cleanup_real_libs() -> None:
+            truststore.extract_from_ssl()
+            for attr, value in saved_ts_attrs.items():
+                setattr(truststore.SSLContext, attr, value)
+            urllib3_ssl.SSLContext = saved_urllib3_ssl_context
+            urllib3_ssl.ssl_wrap_socket = saved_urllib3_wrap
+            urllib3_conn._ssl_wrap_socket_and_match_hostname = saved_conn_match
+            urllib3_conn.ssl_wrap_socket = saved_conn_wrap
+            requests_adapters.HTTPAdapter.cert_verify = saved_requests_cert_verify
+
+        self.addCleanup(cleanup_real_libs)
+
+        class _CapturedWrap(Exception):
+            pass
+
+        def capture_wrap_context(invoke: object) -> ssl.SSLContext:
+            captured: list[ssl.SSLContext] = []
+
+            def fake_wrap_impl(
+                sock: object,
+                ssl_context: ssl.SSLContext,
+                tls_in_tls: bool,
+                server_hostname: str | None = None,
+            ) -> object:
+                captured.append(ssl_context)
+                raise _CapturedWrap()
+
+            dummy_sock = socket.socket()
+            try:
+                with (
+                    mock.patch.object(
+                        urllib3_conn.HTTPSConnection,
+                        "_new_conn",
+                        return_value=dummy_sock,
+                    ),
+                    mock.patch.object(
+                        urllib3_ssl,
+                        "_ssl_wrap_socket_impl",
+                        side_effect=fake_wrap_impl,
+                    ),
+                ):
+                    try:
+                        invoke()  # type: ignore[operator]
+                    except _CapturedWrap:
+                        pass
+            finally:
+                dummy_sock.close()
+
+            self.assertEqual(
+                len(captured),
+                1,
+                "expected exactly one SSL context to reach socket wrapping",
+            )
+            return captured[0]
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ca_file = Path(temp_dir) / "test-ca.pem"
+            ca_file.write_text(TEST_CA_PEM, encoding="ascii")
+
+            with (
+                mock.patch.object(launch_backend.sys, "platform", "win32"),
+                mock.patch.dict(
+                    launch_backend.os.environ,
+                    {"SSL_CERT_FILE": "", "SSL_CERT_DIR": ""},
+                    clear=False,
+                ),
+                mock.patch.object(
+                    orig_ssl_context,
+                    "load_default_certs",
+                    autospec=True,
+                    return_value=None,
+                ) as load_default_spy,
+            ):
+                launch_backend.configure_windows_safe_default_ssl_context()
+
+                # 1. Default urllib3 connection (no custom CA) uses truststore.
+                default_urllib3_ctx = capture_wrap_context(
+                    lambda: urllib3.PoolManager().request(
+                        "GET", "https://example.test/", retries=False
+                    )
+                )
+
+                # 2. Explicit urllib3 ca_certs / ca_cert_dir / ca_cert_data stay on original stdlib.
+                urllib3_ca_file_ctx = capture_wrap_context(
+                    lambda: urllib3.PoolManager(ca_certs=str(ca_file)).request(
+                        "GET", "https://example.test/", retries=False
+                    )
+                )
+                urllib3_ca_dir_ctx = capture_wrap_context(
+                    lambda: urllib3.PoolManager(ca_cert_dir=temp_dir).request(
+                        "GET", "https://example.test/", retries=False
+                    )
+                )
+                urllib3_ca_data_ctx = capture_wrap_context(
+                    lambda: urllib3.PoolManager(ca_cert_data=TEST_CA_PEM).request(
+                        "GET", "https://example.test/", retries=False
+                    )
+                )
+
+                # 3. Requests default verify=True stays on truststore, while explicit
+                #    verify=path / verify=certifi.where() / REQUESTS_CA_BUNDLE stay on stdlib.
+                def run_requests_with_verify(
+                    verify: object, *, trust_env: bool = False
+                ) -> None:
+                    session = requests.Session()
+                    session.trust_env = trust_env
+                    try:
+                        session.get("https://example.test/", verify=verify)
+                    finally:
+                        session.close()
+
+                requests_default_ctx = capture_wrap_context(
+                    lambda: run_requests_with_verify(True)
+                )
+                requests_ca_file_ctx = capture_wrap_context(
+                    lambda: run_requests_with_verify(str(ca_file))
+                )
+                requests_ca_dir_ctx = capture_wrap_context(
+                    lambda: run_requests_with_verify(temp_dir)
+                )
+                requests_certifi_explicit_ctx = capture_wrap_context(
+                    lambda: run_requests_with_verify(certifi.where())
+                )
+                with (
+                    mock.patch.dict(
+                        launch_backend.os.environ,
+                        {"REQUESTS_CA_BUNDLE": str(ca_file), "CURL_CA_BUNDLE": ""},
+                        clear=False,
+                    ),
+                    mock.patch.object(
+                        requests_sessions, "get_environ_proxies", return_value={}
+                    ),
+                ):
+                    requests_env_bundle_ctx = capture_wrap_context(
+                        lambda: run_requests_with_verify(True, trust_env=True)
+                    )
+
+                # Verify real HTTPAdapter.cert_verify never writes CERT_NONE onto the
+                # shared conn object for verify=True (none, valid mTLS cert, or missing cert).
+                class _RealSpyConn:
+                    def __init__(self) -> None:
+                        self._cert_reqs = "CERT_REQUIRED"
+                        self.cert_reqs_history: list[object] = []
+                        self.ca_certs: object = None
+                        self.ca_cert_dir: object = None
+                        self.cert_file: object = None
+                        self.key_file: object = None
+
+                    @property
+                    def cert_reqs(self) -> object:
+                        return self._cert_reqs
+
+                    @cert_reqs.setter
+                    def cert_reqs(self, value: object) -> None:
+                        self.cert_reqs_history.append(value)
+                        self._cert_reqs = value
+
+                real_adapter = requests_adapters.HTTPAdapter()
+                spy_no_cert = _RealSpyConn()
+                real_adapter.cert_verify(spy_no_cert, "https://example.test/", True, None)
+                self.assertEqual(spy_no_cert.cert_reqs, "CERT_REQUIRED")
+                self.assertNotIn("CERT_NONE", spy_no_cert.cert_reqs_history)
+
+                spy_valid_cert = _RealSpyConn()
+                real_adapter.cert_verify(
+                    spy_valid_cert, "https://example.test/", True, str(ca_file)
+                )
+                self.assertEqual(spy_valid_cert.cert_reqs, "CERT_REQUIRED")
+                self.assertEqual(spy_valid_cert.cert_file, str(ca_file))
+                self.assertNotIn("CERT_NONE", spy_valid_cert.cert_reqs_history)
+
+                spy_missing_cert = _RealSpyConn()
+                with self.assertRaises(OSError):
+                    real_adapter.cert_verify(
+                        spy_missing_cert,
+                        "https://example.test/",
+                        True,
+                        str(Path(temp_dir) / "does-not-exist.pem"),
+                    )
+                self.assertEqual(spy_missing_cert.cert_reqs, "CERT_REQUIRED")
+                self.assertNotIn("CERT_NONE", spy_missing_cert.cert_reqs_history)
+
+                # 4. Direct truststore.SSLContext + load_verify_locations() bypasses
+                #    truststore._api._verify_peercerts at wrap_socket() / wrap_bio().
+                direct_custom_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                self.assertIs(type(direct_custom_ctx), truststore.SSLContext)
+                direct_custom_ctx.load_verify_locations(cafile=str(ca_file))
+                self.assertIs(direct_custom_ctx._ctx.sslsocket_class, ssl.SSLSocket)
+                self.assertIs(direct_custom_ctx._ctx.sslobject_class, ssl.SSLObject)
+                bio_in = ssl.MemoryBIO()
+                bio_out = ssl.MemoryBIO()
+                wrapped_bio = direct_custom_ctx.wrap_bio(
+                    bio_in, bio_out, server_hostname="example.test"
+                )
+                self.assertIs(type(wrapped_bio), ssl.SSLObject)
+                self.assertIs(type(wrapped_bio.context), orig_ssl_context)
+
+        self.assertIs(type(default_urllib3_ctx), truststore.SSLContext)
+        self.assertIs(type(requests_default_ctx), truststore.SSLContext)
+        for explicit_ctx in (
+            urllib3_ca_file_ctx,
+            urllib3_ca_dir_ctx,
+            urllib3_ca_data_ctx,
+            requests_ca_file_ctx,
+            requests_ca_dir_ctx,
+            requests_certifi_explicit_ctx,
+            requests_env_bundle_ctx,
+        ):
+            self.assertIs(type(explicit_ctx), orig_ssl_context)
+            self.assertNotIsInstance(explicit_ctx, truststore.SSLContext)
+        for single_ca_ctx in (
+            urllib3_ca_file_ctx,
+            urllib3_ca_data_ctx,
+            requests_ca_file_ctx,
+            requests_env_bundle_ctx,
+        ):
+            self.assertEqual(single_ca_ctx.cert_store_stats()["x509_ca"], 1)
+        self.assertGreater(
+            requests_certifi_explicit_ctx.cert_store_stats()["x509_ca"], 1
+        )
+
+        load_default_spy.assert_not_called()
 
     def test_windows_ssl_context_explicit_env_covers_https_alias_and_direct_client_contexts(
         self,

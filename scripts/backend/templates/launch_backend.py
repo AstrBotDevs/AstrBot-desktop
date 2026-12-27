@@ -4,6 +4,7 @@ import atexit
 import contextlib
 import ctypes
 import functools
+import inspect
 import json
 import os
 import runpy
@@ -11,6 +12,7 @@ import ssl
 import sys
 import threading
 import time
+import types
 from pathlib import Path
 
 BACKEND_DIR = Path(__file__).resolve().parent
@@ -139,6 +141,12 @@ _SSL_SNAPSHOT_ATTRS = (
     "_create_stdlib_context",
     "_create_unverified_context",
 )
+_TRUSTSTORE_PATCHED_ATTRS = (
+    "load_default_certs",
+    "load_verify_locations",
+    "wrap_socket",
+    "wrap_bio",
+)
 
 
 @contextlib.contextmanager
@@ -165,33 +173,327 @@ def _has_explicit_ssl_cert_env() -> bool:
     return cafile is not None or capath is not None
 
 
-def _patch_truststore_load_default_certs(truststore_module: object) -> None:
-    """Prevent truststore.SSLContext.load_default_certs(SERVER_AUTH) from entering
-    CPython's Windows OpenSSL system-store loader (Applink crash #130).
-
-    On Windows, truststore verifies SERVER_AUTH chains via CryptoAPI directly and
-    does not use OpenSSL's X509_STORE populated by load_default_certs().
+def _patch_truststore_ssl_context_methods(truststore_module: object) -> None:
+    """Guard truststore.SSLContext on Windows:
+    1. Skip SERVER_AUTH load_default_certs() so callers never enter CPython's
+       Windows OpenSSL system-store loader (Applink crash #130).
+    2. If a caller explicitly configures CA roots via load_verify_locations()
+       on a truststore.SSLContext after construction, switch that instance's
+       wrap_socket()/wrap_bio() back to its underlying stdlib OpenSSL context
+       so Windows system roots are not consulted ahead of the caller's bundle.
     """
     global _ORIGINAL_TRUSTSTORE_LOAD_DEFAULT_CERTS
     ctx_cls = getattr(truststore_module, "SSLContext", None)
+    if ctx_cls is None:
+        return
+
     orig_load = getattr(ctx_cls, "load_default_certs", None)
-    if ctx_cls is None or not callable(orig_load):
-        return
-    if getattr(orig_load, "_astrbot_windows_safe_load_default_certs", None) is True:
+    if (
+        callable(orig_load)
+        and getattr(orig_load, "_astrbot_windows_safe_load_default_certs", None)
+        is not True
+    ):
+        _ORIGINAL_TRUSTSTORE_LOAD_DEFAULT_CERTS = orig_load
+
+        @functools.wraps(orig_load)
+        def safe_load_default_certs(
+            self: object, purpose: ssl.Purpose = ssl.Purpose.SERVER_AUTH
+        ) -> None:
+            if purpose == ssl.Purpose.SERVER_AUTH:
+                return None
+            return orig_load(self, purpose)
+
+        setattr(
+            safe_load_default_certs, "_astrbot_windows_safe_load_default_certs", True
+        )
+        setattr(safe_load_default_certs, "_astrbot_original_callable", orig_load)
+        setattr(ctx_cls, "load_default_certs", safe_load_default_certs)
+
+    orig_load_verify = getattr(ctx_cls, "load_verify_locations", None)
+    if (
+        callable(orig_load_verify)
+        and getattr(orig_load_verify, "_astrbot_windows_explicit_ca_guard", None)
+        is not True
+    ):
+
+        @functools.wraps(orig_load_verify)
+        def guarded_load_verify_locations(
+            self: object,
+            cafile: object = None,
+            capath: object = None,
+            cadata: object = None,
+        ) -> object:
+            result = orig_load_verify(
+                self, cafile=cafile, capath=capath, cadata=cadata
+            )
+            if cafile is not None or capath is not None or cadata is not None:
+                ctx_lock = getattr(self, "_ctx_lock", None)
+                inner_ctx = getattr(self, "_ctx", None)
+                with ctx_lock if ctx_lock is not None else contextlib.nullcontext():
+                    setattr(self, "_astrbot_use_stdlib_verify", True)
+                    if inner_ctx is not None:
+                        inner_ctx.sslsocket_class = ssl.SSLSocket
+                        inner_ctx.sslobject_class = ssl.SSLObject
+            return result
+
+        setattr(
+            guarded_load_verify_locations, "_astrbot_windows_explicit_ca_guard", True
+        )
+        setattr(
+            guarded_load_verify_locations,
+            "_astrbot_original_callable",
+            orig_load_verify,
+        )
+        setattr(ctx_cls, "load_verify_locations", guarded_load_verify_locations)
+
+    orig_wrap_socket = getattr(ctx_cls, "wrap_socket", None)
+    if (
+        callable(orig_wrap_socket)
+        and getattr(orig_wrap_socket, "_astrbot_windows_explicit_ca_guard", None)
+        is not True
+    ):
+
+        @functools.wraps(orig_wrap_socket)
+        def guarded_wrap_socket(
+            self: object, *args: object, **kwargs: object
+        ) -> object:
+            ctx_lock = getattr(self, "_ctx_lock", None)
+            with ctx_lock if ctx_lock is not None else contextlib.nullcontext():
+                use_stdlib = bool(getattr(self, "_astrbot_use_stdlib_verify", False))
+                inner_ctx = getattr(self, "_ctx", None) if use_stdlib else None
+            if inner_ctx is not None:
+                return inner_ctx.wrap_socket(*args, **kwargs)
+            return orig_wrap_socket(self, *args, **kwargs)
+
+        setattr(guarded_wrap_socket, "_astrbot_windows_explicit_ca_guard", True)
+        setattr(guarded_wrap_socket, "_astrbot_original_callable", orig_wrap_socket)
+        setattr(ctx_cls, "wrap_socket", guarded_wrap_socket)
+
+    orig_wrap_bio = getattr(ctx_cls, "wrap_bio", None)
+    if (
+        callable(orig_wrap_bio)
+        and getattr(orig_wrap_bio, "_astrbot_windows_explicit_ca_guard", None)
+        is not True
+    ):
+
+        @functools.wraps(orig_wrap_bio)
+        def guarded_wrap_bio(self: object, *args: object, **kwargs: object) -> object:
+            ctx_lock = getattr(self, "_ctx_lock", None)
+            with ctx_lock if ctx_lock is not None else contextlib.nullcontext():
+                use_stdlib = bool(getattr(self, "_astrbot_use_stdlib_verify", False))
+                inner_ctx = getattr(self, "_ctx", None) if use_stdlib else None
+            if inner_ctx is not None:
+                return inner_ctx.wrap_bio(*args, **kwargs)
+            return orig_wrap_bio(self, *args, **kwargs)
+
+        setattr(guarded_wrap_bio, "_astrbot_windows_explicit_ca_guard", True)
+        setattr(guarded_wrap_bio, "_astrbot_original_callable", orig_wrap_bio)
+        setattr(ctx_cls, "wrap_bio", guarded_wrap_bio)
+
+
+def _is_requests_preloaded_ssl_context(ssl_context: object) -> bool:
+    if ssl_context is None:
+        return False
+    requests_adapters = sys.modules.get("requests.adapters")
+    if requests_adapters is None:
+        return False
+    preloaded = getattr(requests_adapters, "_preloaded_ssl_context", None)
+    return preloaded is not None and ssl_context is preloaded
+
+
+def _wrap_urllib3_explicit_ca_callable(orig_fn: object) -> object:
+    """Wrap a urllib3 TLS setup helper so calls supplying explicit CA settings
+    (ca_certs, ca_cert_dir, or ca_cert_data) construct the original stdlib
+    ssl.SSLContext instead of truststore.SSLContext (and detach Requests
+    2.32-2.33's shared _preloaded_ssl_context singleton so it is never
+    permanently mutated via load_verify_locations()).
+    """
+    if not callable(orig_fn):
+        return orig_fn
+    if getattr(orig_fn, "_astrbot_windows_explicit_ca_guard", None) is True:
+        return orig_fn
+
+    param_indices: dict[str, int] = {}
+    try:
+        params = list(inspect.signature(orig_fn).parameters.values())
+        for idx, param in enumerate(params):
+            if param.kind in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            ) and param.name in (
+                "ssl_context",
+                "ca_certs",
+                "ca_cert_dir",
+                "ca_cert_data",
+            ):
+                param_indices[param.name] = idx
+    except (TypeError, ValueError):
+        pass
+
+    ssl_ctx_idx = param_indices.get("ssl_context")
+    ca_indices = tuple(
+        param_indices[name]
+        for name in ("ca_certs", "ca_cert_dir", "ca_cert_data")
+        if name in param_indices
+    )
+
+    @functools.wraps(orig_fn)
+    def guarded_urllib3_ssl_call(*args: object, **kwargs: object) -> object:
+        ssl_context = kwargs.get("ssl_context")
+        if (
+            ssl_context is None
+            and "ssl_context" not in kwargs
+            and ssl_ctx_idx is not None
+            and ssl_ctx_idx < len(args)
+        ):
+            ssl_context = args[ssl_ctx_idx]
+
+        has_explicit_ca = bool(
+            kwargs.get("ca_certs")
+            or kwargs.get("ca_cert_dir")
+            or kwargs.get("ca_cert_data")
+            or any(idx < len(args) and bool(args[idx]) for idx in ca_indices)
+        )
+        if has_explicit_ca:
+            if ssl_context is None:
+                with _force_original_ssl_context():
+                    return orig_fn(*args, **kwargs)
+            if _is_requests_preloaded_ssl_context(ssl_context):
+                if "ssl_context" in kwargs:
+                    updated_kwargs = dict(kwargs)
+                    updated_kwargs["ssl_context"] = None
+                    with _force_original_ssl_context():
+                        return orig_fn(*args, **updated_kwargs)
+                if ssl_ctx_idx is not None and ssl_ctx_idx < len(args):
+                    updated_args = list(args)
+                    updated_args[ssl_ctx_idx] = None
+                    with _force_original_ssl_context():
+                        return orig_fn(*updated_args, **kwargs)
+        return orig_fn(*args, **kwargs)
+
+    setattr(guarded_urllib3_ssl_call, "_astrbot_windows_explicit_ca_guard", True)
+    setattr(guarded_urllib3_ssl_call, "_astrbot_original_callable", orig_fn)
+    return guarded_urllib3_ssl_call
+
+
+def _patch_urllib3_explicit_ca_wrappers() -> None:
+    """Keep explicitly configured urllib3/Requests connections on the original
+    stdlib ssl.SSLContext verifier while preserving truststore for default
+    verification.
+    """
+    urllib3_ssl = sys.modules.get("urllib3.util.ssl_")
+    if urllib3_ssl is None:
         return
 
-    _ORIGINAL_TRUSTSTORE_LOAD_DEFAULT_CERTS = orig_load
+    orig_ssl_wrap_socket = None
+    wrapped_ssl_wrap_socket = None
+    current_wrap = getattr(urllib3_ssl, "ssl_wrap_socket", None)
+    if callable(current_wrap):
+        orig_ssl_wrap_socket = current_wrap
+        wrapped_ssl_wrap_socket = _wrap_urllib3_explicit_ca_callable(current_wrap)
+        if wrapped_ssl_wrap_socket is not current_wrap:
+            setattr(urllib3_ssl, "ssl_wrap_socket", wrapped_ssl_wrap_socket)
 
-    @functools.wraps(orig_load)
-    def safe_load_default_certs(
-        self: object, purpose: ssl.Purpose = ssl.Purpose.SERVER_AUTH
-    ) -> None:
-        if purpose == ssl.Purpose.SERVER_AUTH:
+    urllib3_conn = sys.modules.get("urllib3.connection", _UNSET)
+    if (
+        urllib3_conn is _UNSET
+        and sys.modules.get("urllib3") is not None
+        and orig_ssl_wrap_socket is not None
+    ):
+        try:
+            import urllib3.connection as imported_urllib3_conn
+
+            urllib3_conn = imported_urllib3_conn
+        except ImportError:
+            urllib3_conn = None
+
+    if urllib3_conn is not None and urllib3_conn is not _UNSET:
+        current_match = getattr(
+            urllib3_conn, "_ssl_wrap_socket_and_match_hostname", None
+        )
+        if callable(current_match):
+            wrapped_match = _wrap_urllib3_explicit_ca_callable(current_match)
+            if wrapped_match is not current_match:
+                setattr(
+                    urllib3_conn,
+                    "_ssl_wrap_socket_and_match_hostname",
+                    wrapped_match,
+                )
+
+        conn_wrap = getattr(urllib3_conn, "ssl_wrap_socket", None)
+        if callable(conn_wrap):
+            if (
+                orig_ssl_wrap_socket is not None
+                and wrapped_ssl_wrap_socket is not None
+                and conn_wrap is orig_ssl_wrap_socket
+            ):
+                setattr(urllib3_conn, "ssl_wrap_socket", wrapped_ssl_wrap_socket)
+            else:
+                wrapped_conn_wrap = _wrap_urllib3_explicit_ca_callable(conn_wrap)
+                if wrapped_conn_wrap is not conn_wrap:
+                    setattr(urllib3_conn, "ssl_wrap_socket", wrapped_conn_wrap)
+
+
+def _patch_requests_default_verify_wrapper() -> None:
+    """Keep Requests default verification (verify=True) on truststore instead of
+    forcing DEFAULT_CA_BUNDLE_PATH (certifi) onto urllib3 connections, while
+    preserving explicit verify=<path>, verify=certifi.where(), verify=False,
+    REQUESTS_CA_BUNDLE/CURL_CA_BUNDLE, and client mTLS cert handling.
+
+    truststore.inject_into_ssl() already imports requests.adapters when Requests
+    is installed, so inspecting sys.modules avoids eager third-party imports in
+    environments or tests without Requests.
+    """
+    requests_adapters = sys.modules.get("requests.adapters")
+    if requests_adapters is None:
+        return
+
+    http_adapter = getattr(requests_adapters, "HTTPAdapter", None)
+    orig_cert_verify = getattr(http_adapter, "cert_verify", None)
+    if http_adapter is None or not callable(orig_cert_verify):
+        return
+    if getattr(orig_cert_verify, "_astrbot_windows_truststore_verify", None) is True:
+        return
+
+    @functools.wraps(orig_cert_verify)
+    def guarded_cert_verify(
+        self: object,
+        conn: object,
+        url: str,
+        verify: object,
+        cert: object,
+    ) -> object:
+        if (
+            verify is True
+            and isinstance(url, str)
+            and url.lower().startswith("https")
+            and _TRUSTSTORE_INJECTED
+            and not _has_explicit_ssl_cert_env()
+        ):
+            # Validate client mTLS `cert` on an off-pool scratch object so the
+            # live shared urllib3 connection pool never transiently sees
+            # cert_reqs="CERT_NONE" (under concurrency or on missing-cert OSError).
+            cert_file = _UNSET
+            key_file = _UNSET
+            if cert:
+                scratch_conn = types.SimpleNamespace()
+                orig_cert_verify(self, scratch_conn, url, False, cert)
+                cert_file = getattr(scratch_conn, "cert_file", _UNSET)
+                key_file = getattr(scratch_conn, "key_file", _UNSET)
+
+            setattr(conn, "cert_reqs", "CERT_REQUIRED")
+            setattr(conn, "ca_certs", None)
+            setattr(conn, "ca_cert_dir", None)
+            if cert_file is not _UNSET:
+                setattr(conn, "cert_file", cert_file)
+            if key_file is not _UNSET:
+                setattr(conn, "key_file", key_file)
             return None
-        return orig_load(self, purpose)
+        return orig_cert_verify(self, conn, url, verify, cert)
 
-    setattr(safe_load_default_certs, "_astrbot_windows_safe_load_default_certs", True)
-    setattr(ctx_cls, "load_default_certs", safe_load_default_certs)
+    setattr(guarded_cert_verify, "_astrbot_windows_truststore_verify", True)
+    setattr(guarded_cert_verify, "_astrbot_original_callable", orig_cert_verify)
+    setattr(http_adapter, "cert_verify", guarded_cert_verify)
 
 
 def _make_safe_client_ssl_context_class(
@@ -395,9 +697,23 @@ def _install_safe_client_ssl_context(
 
 def _snapshot_ssl_injection_state(truststore_module: object) -> dict[str, object]:
     urllib3_ssl = sys.modules.get("urllib3.util.ssl_")
+    urllib3_conn = sys.modules.get("urllib3.connection")
     requests_adapters = sys.modules.get("requests.adapters")
+    http_adapter = (
+        getattr(requests_adapters, "HTTPAdapter", None)
+        if requests_adapters is not None
+        else None
+    )
     truststore_ctx_cls = getattr(truststore_module, "SSLContext", None)
     ssl_attrs = {attr: getattr(ssl, attr, _UNSET) for attr in _SSL_SNAPSHOT_ATTRS}
+    truststore_ctx_attrs = (
+        {
+            attr: getattr(truststore_ctx_cls, attr, _UNSET)
+            for attr in _TRUSTSTORE_PATCHED_ATTRS
+        }
+        if truststore_ctx_cls is not None
+        else {}
+    )
     return {
         "ssl_attrs": ssl_attrs,
         "ssl_context": ssl_attrs["SSLContext"],
@@ -406,18 +722,55 @@ def _snapshot_ssl_injection_state(truststore_module: object) -> dict[str, object
             if urllib3_ssl is not None
             else _UNSET
         ),
+        "urllib3_ssl_wrap_socket": (
+            getattr(urllib3_ssl, "ssl_wrap_socket", _UNSET)
+            if urllib3_ssl is not None
+            else _UNSET
+        ),
+        "urllib3_conn_ssl_wrap_and_match": (
+            getattr(urllib3_conn, "_ssl_wrap_socket_and_match_hostname", _UNSET)
+            if urllib3_conn is not None
+            else _UNSET
+        ),
+        "urllib3_conn_ssl_wrap_socket": (
+            getattr(urllib3_conn, "ssl_wrap_socket", _UNSET)
+            if urllib3_conn is not None
+            else _UNSET
+        ),
         "requests_preloaded_ssl_context": (
             getattr(requests_adapters, "_preloaded_ssl_context", _UNSET)
             if requests_adapters is not None
             else _UNSET
         ),
-        "truststore_load_default_certs": (
-            getattr(truststore_ctx_cls, "load_default_certs", _UNSET)
-            if truststore_ctx_cls is not None
+        "requests_http_adapter_cert_verify": (
+            getattr(http_adapter, "cert_verify", _UNSET)
+            if http_adapter is not None
             else _UNSET
         ),
+        "truststore_ctx_attrs": truststore_ctx_attrs,
         "orig_truststore_load_default_certs": _ORIGINAL_TRUSTSTORE_LOAD_DEFAULT_CERTS,
     }
+
+
+def _restore_or_unwrap_attr(
+    target: object,
+    attr: str,
+    saved_value: object,
+) -> None:
+    if saved_value is not _UNSET:
+        if getattr(target, attr, _UNSET) is not saved_value:
+            try:
+                setattr(target, attr, saved_value)
+            except Exception:
+                pass
+        return
+    current = getattr(target, attr, None)
+    original = getattr(current, "_astrbot_original_callable", _UNSET)
+    if original is not _UNSET:
+        try:
+            setattr(target, attr, original)
+        except Exception:
+            pass
 
 
 def _rollback_ssl_injection_state(
@@ -450,6 +803,22 @@ def _rollback_ssl_injection_state(
             setattr(urllib3_ssl, "SSLContext", snapshot["urllib3_ssl_context"])
         elif hasattr(urllib3_ssl, "SSLContext"):
             setattr(urllib3_ssl, "SSLContext", pre_ssl_context)
+        _restore_or_unwrap_attr(
+            urllib3_ssl, "ssl_wrap_socket", snapshot["urllib3_ssl_wrap_socket"]
+        )
+
+    urllib3_conn = sys.modules.get("urllib3.connection")
+    if urllib3_conn is not None:
+        _restore_or_unwrap_attr(
+            urllib3_conn,
+            "_ssl_wrap_socket_and_match_hostname",
+            snapshot["urllib3_conn_ssl_wrap_and_match"],
+        )
+        _restore_or_unwrap_attr(
+            urllib3_conn,
+            "ssl_wrap_socket",
+            snapshot["urllib3_conn_ssl_wrap_socket"],
+        )
 
     truststore_ctx_cls = getattr(truststore_module, "SSLContext", None)
     requests_adapters = sys.modules.get("requests.adapters")
@@ -470,18 +839,18 @@ def _rollback_ssl_injection_state(
                 and isinstance(current_preloaded, truststore_ctx_cls)
             ):
                 setattr(requests_adapters, "_preloaded_ssl_context", None)
+        http_adapter = getattr(requests_adapters, "HTTPAdapter", None)
+        if http_adapter is not None:
+            _restore_or_unwrap_attr(
+                http_adapter,
+                "cert_verify",
+                snapshot.get("requests_http_adapter_cert_verify", _UNSET),
+            )
 
-    saved_load_default_certs = snapshot["truststore_load_default_certs"]
-    if (
-        truststore_ctx_cls is not None
-        and saved_load_default_certs is not _UNSET
-        and getattr(truststore_ctx_cls, "load_default_certs", _UNSET)
-        is not saved_load_default_certs
-    ):
-        try:
-            setattr(truststore_ctx_cls, "load_default_certs", saved_load_default_certs)
-        except Exception:
-            pass
+    truststore_ctx_attrs = snapshot.get("truststore_ctx_attrs")
+    if truststore_ctx_cls is not None and isinstance(truststore_ctx_attrs, dict):
+        for attr, saved_value in truststore_ctx_attrs.items():
+            _restore_or_unwrap_attr(truststore_ctx_cls, attr, saved_value)
     _ORIGINAL_TRUSTSTORE_LOAD_DEFAULT_CERTS = snapshot[
         "orig_truststore_load_default_certs"
     ]
@@ -553,12 +922,14 @@ def configure_windows_safe_default_ssl_context() -> None:
             snapshot = _snapshot_ssl_injection_state(truststore)
             try:
                 truststore.inject_into_ssl()
-                _patch_truststore_load_default_certs(truststore)
+                _patch_truststore_ssl_context_methods(truststore)
                 _install_client_only_ssl_context(
                     snapshot["ssl_context"],
                     truststore,
                     certifi_module=certifi,
                 )
+                _patch_urllib3_explicit_ca_wrappers()
+                _patch_requests_default_verify_wrapper()
             except Exception as exc:
                 _rollback_ssl_injection_state(snapshot, truststore)
                 print(
