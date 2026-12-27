@@ -1,9 +1,12 @@
 import builtins
 import contextlib
 import http.client
+import importlib
 import importlib.util
+import io
 import socket
 import ssl
+import subprocess
 import sys
 import tempfile
 import types
@@ -169,19 +172,23 @@ class StartupHeartbeatTests(unittest.TestCase):
                         cur_truststore_ctx_cls, attr, saved_val
                     )
 
+            launch_backend._remove_deferred_ssl_import_hook()
             launch_backend._ORIGINAL_SSL_CONTEXT = None
             launch_backend._ORIGINAL_CREATE_DEFAULT_CONTEXT = None
             launch_backend._ORIGINAL_CREATE_DEFAULT_HTTPS_CONTEXT = None
             launch_backend._ORIGINAL_TRUSTSTORE_LOAD_DEFAULT_CERTS = None
             launch_backend._TRUSTSTORE_INJECTED = False
+            launch_backend._TRUSTSTORE_LOAD_DEFAULT_CERTS_GUARDED = False
             launch_backend._SSL_DISPATCH_STATE.force_original_depth = 0
 
         self.addCleanup(restore_ssl_state)
+        launch_backend._remove_deferred_ssl_import_hook()
         launch_backend._ORIGINAL_SSL_CONTEXT = None
         launch_backend._ORIGINAL_CREATE_DEFAULT_CONTEXT = None
         launch_backend._ORIGINAL_CREATE_DEFAULT_HTTPS_CONTEXT = None
         launch_backend._ORIGINAL_TRUSTSTORE_LOAD_DEFAULT_CERTS = None
         launch_backend._TRUSTSTORE_INJECTED = False
+        launch_backend._TRUSTSTORE_LOAD_DEFAULT_CERTS_GUARDED = False
         launch_backend._SSL_DISPATCH_STATE.force_original_depth = 0
 
     def test_windows_ssl_context_patch_uses_certifi_with_original_context(self) -> None:
@@ -340,6 +347,7 @@ class StartupHeartbeatTests(unittest.TestCase):
                 self.protocol = protocol
                 self.verify_mode = ssl.CERT_NONE
                 self.check_hostname = False
+                self.verify_flags = 0
 
         def fake_inject_into_ssl() -> None:
             launch_backend.ssl.SSLContext = FakeTruststoreSSLContext
@@ -350,7 +358,7 @@ class StartupHeartbeatTests(unittest.TestCase):
         )
         fake_certifi = mock.Mock()
         original_create_default_context = mock.Mock(
-            side_effect=AssertionError("must not call unguarded default context loader")
+            wraps=ssl.create_default_context
         )
 
         with mock.patch.object(launch_backend.sys, "platform", "win32"):
@@ -389,6 +397,7 @@ class StartupHeartbeatTests(unittest.TestCase):
 
         fake_truststore.inject_into_ssl.assert_called_once_with()
         self.assertTrue(launch_backend._TRUSTSTORE_INJECTED)
+        self.assertTrue(launch_backend._TRUSTSTORE_LOAD_DEFAULT_CERTS_GUARDED)
         self.assertIs(first_patched, second_patched)
         self.assertIsNotNone(launch_backend._ORIGINAL_CREATE_DEFAULT_CONTEXT)
         self.assertIs(type(ctx), FakeTruststoreSSLContext)
@@ -396,7 +405,9 @@ class StartupHeartbeatTests(unittest.TestCase):
         self.assertEqual(created_orig_protocols, [])
         self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
         self.assertTrue(ctx.check_hostname)
-        original_create_default_context.assert_not_called()
+        original_create_default_context.assert_called_once_with(
+            ssl.Purpose.SERVER_AUTH
+        )
         fake_certifi.where.assert_not_called()
 
     def test_windows_ssl_context_keeps_original_ssl_context_for_server_tls(
@@ -1794,6 +1805,354 @@ class StartupHeartbeatTests(unittest.TestCase):
                 "_astrbot_windows_explicit_ca_guard",
                 False,
             )
+        )
+
+    def test_windows_ssl_context_warns_when_expected_hook_attributes_or_internals_are_missing(
+        self,
+    ) -> None:
+        class BareTruststoreSSLContext:
+            def __init__(self, protocol: object = None) -> None:
+                self.protocol = protocol
+                self.verify_mode = ssl.CERT_NONE
+                self.check_hostname = False
+
+        class RestructuredTruststoreSSLContext:
+            def __init__(self, protocol: object = None) -> None:
+                self.protocol = protocol
+
+            def load_default_certs(
+                self, purpose: ssl.Purpose = ssl.Purpose.SERVER_AUTH
+            ) -> None:
+                return None
+
+            def load_verify_locations(
+                self,
+                cafile: object = None,
+                capath: object = None,
+                cadata: object = None,
+            ) -> None:
+                return None
+
+            def wrap_socket(self, sock: object, **kwargs: object) -> object:
+                return ("truststore-fallback-sock", sock)
+
+            def wrap_bio(
+                self, incoming: object, outgoing: object, **kwargs: object
+            ) -> object:
+                return ("truststore-fallback-bio", incoming, outgoing)
+
+        # 1. Missing methods on truststore.SSLContext emit warnings and avoid
+        #    delegating to unguarded _ORIGINAL_CREATE_DEFAULT_CONTEXT.
+        fake_bare_truststore = types.SimpleNamespace(
+            SSLContext=BareTruststoreSSLContext,
+            inject_into_ssl=mock.Mock(
+                side_effect=lambda: setattr(
+                    launch_backend.ssl, "SSLContext", BareTruststoreSSLContext
+                )
+            ),
+        )
+        unguarded_create = mock.Mock(
+            side_effect=AssertionError("must not delegate when load_default_certs is unguarded")
+        )
+        fake_empty_urllib3_ssl = types.SimpleNamespace()
+        fake_empty_urllib3_conn = types.SimpleNamespace()
+        fake_empty_requests_adapters = types.SimpleNamespace()
+        stderr_buf = io.StringIO()
+
+        with (
+            mock.patch.object(launch_backend.sys, "platform", "win32"),
+            mock.patch.dict(
+                launch_backend.os.environ,
+                {"SSL_CERT_FILE": "", "SSL_CERT_DIR": ""},
+                clear=False,
+            ),
+            mock.patch.object(
+                launch_backend.ssl, "create_default_context", unguarded_create
+            ),
+            mock.patch.dict(
+                "sys.modules",
+                {
+                    "truststore": fake_bare_truststore,
+                    "certifi": None,
+                    "urllib3.util.ssl_": fake_empty_urllib3_ssl,
+                    "urllib3.connection": fake_empty_urllib3_conn,
+                    "requests.adapters": fake_empty_requests_adapters,
+                },
+            ),
+            contextlib.redirect_stderr(stderr_buf),
+        ):
+            launch_backend.configure_windows_safe_default_ssl_context()
+            ctx = launch_backend.ssl.create_default_context()
+
+        stderr_output = stderr_buf.getvalue()
+        self.assertFalse(launch_backend._TRUSTSTORE_LOAD_DEFAULT_CERTS_GUARDED)
+        self.assertIs(type(ctx), BareTruststoreSSLContext)
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(ctx.check_hostname)
+        unguarded_create.assert_not_called()
+        for expected_snippet in (
+            "truststore.SSLContext.load_default_certs is missing or not callable",
+            "truststore.SSLContext.load_verify_locations is missing or not callable",
+            "truststore.SSLContext.wrap_socket is missing or not callable",
+            "truststore.SSLContext.wrap_bio is missing or not callable",
+            "urllib3.util.ssl_.SSLContext is missing",
+            "urllib3.util.ssl_.ssl_wrap_socket is missing or not callable",
+            "urllib3.connection is missing expected hook attribute(s) (_ssl_wrap_socket_and_match_hostname, ssl_wrap_socket)",
+            "requests.adapters.HTTPAdapter is missing",
+        ):
+            self.assertIn(expected_snippet, stderr_output)
+
+        # 2. Missing private internals (_ctx / _ctx_lock) on a truststore.SSLContext
+        #    instance and missing HTTPAdapter.cert_verify emit explicit warnings.
+        stderr_buf_2 = io.StringIO()
+        fake_restructured_ts = types.SimpleNamespace(
+            SSLContext=RestructuredTruststoreSSLContext
+        )
+        fake_requests_no_cert_verify = types.SimpleNamespace(
+            HTTPAdapter=type("BrokenHTTPAdapter", (), {})
+        )
+        with contextlib.redirect_stderr(stderr_buf_2):
+            launch_backend._patch_truststore_ssl_context_methods(fake_restructured_ts)
+            restructured_ctx = RestructuredTruststoreSSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            restructured_ctx.load_verify_locations(cafile="custom.pem")
+            sock_res = restructured_ctx.wrap_socket("dummy-sock")
+            bio_res = restructured_ctx.wrap_bio("in", "out")
+            launch_backend._patch_requests_default_verify_wrapper(
+                fake_requests_no_cert_verify
+            )
+
+        stderr_output_2 = stderr_buf_2.getvalue()
+        self.assertEqual(sock_res[0], "truststore-fallback-sock")
+        self.assertEqual(bio_res[0], "truststore-fallback-bio")
+        for expected_snippet in (
+            "truststore.SSLContext is missing expected internals (_ctx, _ctx_lock)",
+            "truststore.SSLContext._ctx.wrap_socket is unavailable after load_verify_locations()",
+            "truststore.SSLContext._ctx.wrap_bio is unavailable after load_verify_locations()",
+            "requests.adapters.HTTPAdapter.cert_verify is missing or not callable",
+        ):
+            self.assertIn(expected_snippet, stderr_output_2)
+
+    def test_windows_ssl_context_hooks_requests_and_urllib3_on_demand_when_not_eagerly_imported(
+        self,
+    ) -> None:
+        orig_ssl_context = ssl.SSLContext
+
+        class FakeTruststoreSSLContext(orig_ssl_context):
+            def __init__(self, protocol: object = ssl.PROTOCOL_TLS_CLIENT) -> None:
+                self._protocol = protocol
+
+            def load_default_certs(
+                self, purpose: ssl.Purpose = ssl.Purpose.SERVER_AUTH
+            ) -> None:
+                return None
+
+        # Simulate a future truststore.inject_into_ssl() that does NOT eagerly
+        # import requests.adapters or urllib3.
+        fake_truststore = types.SimpleNamespace(
+            SSLContext=FakeTruststoreSSLContext,
+            inject_into_ssl=mock.Mock(
+                side_effect=lambda: setattr(
+                    launch_backend.ssl, "SSLContext", FakeTruststoreSSLContext
+                )
+            ),
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / "requests").mkdir()
+            (root / "requests" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "requests" / "adapters.py").write_text(
+                "class HTTPAdapter:\n"
+                "    def cert_verify(self, conn, url, verify, cert):\n"
+                "        if url.lower().startswith('https') and verify:\n"
+                "            conn.cert_reqs = 'CERT_REQUIRED'\n"
+                "            conn.ca_certs = 'default-certifi.pem' if verify is True else verify\n"
+                "            conn.ca_cert_dir = None\n"
+                "        else:\n"
+                "            conn.cert_reqs = 'CERT_NONE'\n"
+                "            conn.ca_certs = None\n"
+                "            conn.ca_cert_dir = None\n",
+                encoding="utf-8",
+            )
+            (root / "urllib3" / "util").mkdir(parents=True)
+            (root / "urllib3" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "urllib3" / "util" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "urllib3" / "util" / "ssl_.py").write_text(
+                "import ssl\n"
+                "from ssl import SSLContext\n"
+                "def ssl_wrap_socket(sock, *, ca_certs=None, ca_cert_dir=None, ca_cert_data=None, ssl_context=None):\n"
+                "    return ssl_context or SSLContext(ssl.PROTOCOL_TLS_CLIENT)\n",
+                encoding="utf-8",
+            )
+            (root / "urllib3" / "connection.py").write_text(
+                "import ssl\n"
+                "from urllib3.util.ssl_ import SSLContext, ssl_wrap_socket\n"
+                "def _ssl_wrap_socket_and_match_hostname(sock, *, ca_certs=None, ca_cert_dir=None, ca_cert_data=None, ssl_context=None):\n"
+                "    return ssl_context or SSLContext(ssl.PROTOCOL_TLS_CLIENT)\n",
+                encoding="utf-8",
+            )
+
+            modules_to_isolate = [
+                name
+                for name in list(sys.modules)
+                if name == "requests"
+                or name.startswith("requests.")
+                or name == "urllib3"
+                or name.startswith("urllib3.")
+            ]
+            with (
+                mock.patch.object(launch_backend.sys, "platform", "win32"),
+                mock.patch.dict(
+                    launch_backend.os.environ,
+                    {"SSL_CERT_FILE": "", "SSL_CERT_DIR": ""},
+                    clear=False,
+                ),
+                mock.patch.object(sys, "path", [str(root), *sys.path]),
+                mock.patch.dict(
+                    "sys.modules",
+                    {"truststore": fake_truststore, "certifi": None},
+                ),
+            ):
+                for mod_name in modules_to_isolate:
+                    sys.modules.pop(mod_name, None)
+                importlib.invalidate_caches()
+
+                launch_backend.configure_windows_safe_default_ssl_context()
+                self.assertNotIn("requests", sys.modules)
+                self.assertNotIn("requests.adapters", sys.modules)
+                self.assertNotIn("urllib3.util.ssl_", sys.modules)
+                self.assertNotIn("urllib3.connection", sys.modules)
+                self.assertIn(launch_backend._DEFERRED_SSL_IMPORT_HOOK, sys.meta_path)
+
+                requests_adapters = importlib.import_module("requests.adapters")
+                urllib3_ssl = importlib.import_module("urllib3.util.ssl_")
+                urllib3_conn = importlib.import_module("urllib3.connection")
+
+                self.assertNotIsInstance(
+                    requests_adapters.__loader__, launch_backend._PostImportHookLoader
+                )
+                self.assertNotIsInstance(
+                    requests_adapters.__spec__.loader,
+                    launch_backend._PostImportHookLoader,
+                )
+                self.assertTrue(
+                    getattr(
+                        requests_adapters.HTTPAdapter.cert_verify,
+                        "_astrbot_windows_truststore_verify",
+                        False,
+                    )
+                )
+                self.assertTrue(
+                    getattr(
+                        urllib3_ssl.ssl_wrap_socket,
+                        "_astrbot_windows_explicit_ca_guard",
+                        False,
+                    )
+                )
+                self.assertTrue(
+                    getattr(
+                        urllib3_conn._ssl_wrap_socket_and_match_hostname,
+                        "_astrbot_windows_explicit_ca_guard",
+                        False,
+                    )
+                )
+
+                conn_default = types.SimpleNamespace()
+                requests_adapters.HTTPAdapter().cert_verify(
+                    conn_default, "https://example.test/", True, None
+                )
+                self.assertEqual(conn_default.cert_reqs, "CERT_REQUIRED")
+                self.assertIsNone(conn_default.ca_certs)
+
+                default_urllib3_ctx = urllib3_conn._ssl_wrap_socket_and_match_hostname(
+                    object()
+                )
+                explicit_urllib3_ctx = (
+                    urllib3_conn._ssl_wrap_socket_and_match_hostname(
+                        object(), ca_certs="custom.pem"
+                    )
+                )
+                self.assertIs(type(default_urllib3_ctx), FakeTruststoreSSLContext)
+                self.assertIs(type(explicit_urllib3_ctx), orig_ssl_context)
+
+                # Rollback cleans up the deferred finder from sys.meta_path.
+                finder = launch_backend._DEFERRED_SSL_IMPORT_HOOK
+                launch_backend._remove_deferred_ssl_import_hook()
+                self.assertNotIn(finder, sys.meta_path)
+                self.assertIsNone(launch_backend._DEFERRED_SSL_IMPORT_HOOK)
+
+        # When requests is absent (not installed), startup must succeed cleanly.
+        launch_backend._ORIGINAL_SSL_CONTEXT = None
+        launch_backend._ORIGINAL_CREATE_DEFAULT_CONTEXT = None
+        launch_backend._ORIGINAL_CREATE_DEFAULT_HTTPS_CONTEXT = None
+        launch_backend._TRUSTSTORE_INJECTED = False
+        launch_backend._TRUSTSTORE_LOAD_DEFAULT_CERTS_GUARDED = False
+        stderr_absent = io.StringIO()
+        with (
+            mock.patch.object(launch_backend.sys, "platform", "win32"),
+            mock.patch.dict(
+                launch_backend.os.environ,
+                {"SSL_CERT_FILE": "", "SSL_CERT_DIR": ""},
+                clear=False,
+            ),
+            mock.patch.dict(
+                "sys.modules",
+                {
+                    "truststore": fake_truststore,
+                    "certifi": None,
+                    "requests": None,
+                    "requests.adapters": None,
+                },
+            ),
+            contextlib.redirect_stderr(stderr_absent),
+        ):
+            launch_backend.configure_windows_safe_default_ssl_context()
+            with self.assertRaises(ModuleNotFoundError):
+                importlib.import_module("requests.adapters")
+        self.assertTrue(launch_backend._TRUSTSTORE_INJECTED)
+        self.assertEqual(stderr_absent.getvalue(), "")
+
+    @unittest.skipUnless(
+        _HAS_REAL_TRUSTSTORE and _HAS_REAL_URLLIB3 and _HAS_REAL_REQUESTS,
+        "truststore, urllib3, and requests are required",
+    )
+    def test_windows_ssl_context_real_requests_deferred_import_when_truststore_skips_requests(
+        self,
+    ) -> None:
+        script = (
+            "import importlib.util, ssl, sys, types\n"
+            "import truststore\n"
+            "def inject_without_requests():\n"
+            "    ssl.SSLContext = truststore.SSLContext\n"
+            "    import urllib3.util.ssl_ as urllib3_ssl\n"
+            "    urllib3_ssl.SSLContext = truststore.SSLContext\n"
+            "truststore.inject_into_ssl = inject_without_requests\n"
+            f"spec = importlib.util.spec_from_file_location('lb', {str(MODULE_PATH)!r})\n"
+            "lb = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(lb)\n"
+            "sys.platform = 'win32'\n"
+            "lb.os.environ.pop('SSL_CERT_FILE', None)\n"
+            "lb.os.environ.pop('SSL_CERT_DIR', None)\n"
+            "lb.configure_windows_safe_default_ssl_context()\n"
+            "assert 'requests' not in sys.modules, 'requests should not be imported eagerly'\n"
+            "import requests\n"
+            "import requests.adapters as ra\n"
+            "assert getattr(ra.HTTPAdapter.cert_verify, '_astrbot_windows_truststore_verify', False), 'deferred hook missed cert_verify'\n"
+            "assert not isinstance(ra.__loader__, lb._PostImportHookLoader)\n"
+            "conn = types.SimpleNamespace(cert_reqs=None, ca_certs='stale', ca_cert_dir='stale')\n"
+            "ra.HTTPAdapter().cert_verify(conn, 'https://example.test/', True, None)\n"
+            "assert conn.cert_reqs == 'CERT_REQUIRED' and conn.ca_certs is None and conn.ca_cert_dir is None\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            f"subprocess failed:\nstdout={result.stdout}\nstderr={result.stderr}",
         )
 
     @unittest.skipUnless(

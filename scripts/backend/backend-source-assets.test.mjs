@@ -15,12 +15,12 @@ test('backend build includes the STT health-check audio in the packaged app', as
   );
 });
 
-test('backend build installs truststore into the packaged Windows runtime', async () => {
+test('backend build installs a bounded truststore 0.10.x range into the packaged Windows runtime', async () => {
   const source = await readFile(buildBackendPath, 'utf8');
 
   assert.match(
     source,
-    /if\s*\(\s*process\.platform\s*===\s*['"]win32['"]\s*\)\s*\{[\s\S]*?['"]truststore>=0\.10\.0['"]/s,
-    'the packaged Windows runtime must include truststore so system CA roots work out of the box',
+    /if\s*\(\s*process\.platform\s*===\s*['"]win32['"]\s*\)\s*\{[\s\S]*?['"]truststore>=0\.10\.0,<0\.11['"]/s,
+    'the packaged Windows runtime must install truststore>=0.10.0,<0.11 so system CA roots work without drifting across incompatible minor releases',
   );
 });

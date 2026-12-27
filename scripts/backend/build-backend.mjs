@@ -587,7 +587,7 @@ const installRuntimeDependencies = (runtimePython) => {
   if (process.platform === 'win32') {
     const windowsPackages = [
       { label: 'Windows MSVC runtime package', requirement: 'msvc-runtime' },
-      { label: 'Windows truststore package', requirement: 'truststore>=0.10.0' },
+      { label: 'Windows truststore package', requirement: 'truststore>=0.10.0,<0.11' },
     ];
     for (const { label, requirement } of windowsPackages) {
       const packageResult = runPipInstall(['--only-binary=:all:', requirement]);
