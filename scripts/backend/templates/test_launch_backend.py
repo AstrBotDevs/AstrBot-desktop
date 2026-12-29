@@ -2365,8 +2365,11 @@ class StartupHeartbeatTests(unittest.TestCase):
     def test_windows_ssl_context_real_requests_deferred_import_when_truststore_skips_requests(
         self,
     ) -> None:
+        # Pre-import stdlib modules whose import-time sys.platform checks load
+        # Windows-only extensions (e.g. shutil -> _winapi on Linux) before
+        # simulating win32, and restore sys.platform before importing requests.
         script = (
-            "import importlib.util, ssl, sys, types\n"
+            "import importlib.metadata, importlib.resources, importlib.util, shutil, ssl, sys, types\n"
             "import truststore\n"
             "def inject_without_requests():\n"
             "    ssl.SSLContext = truststore.SSLContext\n"
@@ -2376,10 +2379,15 @@ class StartupHeartbeatTests(unittest.TestCase):
             f"spec = importlib.util.spec_from_file_location('lb', {str(MODULE_PATH)!r})\n"
             "lb = importlib.util.module_from_spec(spec)\n"
             "spec.loader.exec_module(lb)\n"
+            "orig_platform = sys.platform\n"
             "sys.platform = 'win32'\n"
-            "lb.os.environ.pop('SSL_CERT_FILE', None)\n"
-            "lb.os.environ.pop('SSL_CERT_DIR', None)\n"
-            "lb.configure_windows_safe_default_ssl_context()\n"
+            "try:\n"
+            "    lb.os.environ.pop('SSL_CERT_FILE', None)\n"
+            "    lb.os.environ.pop('SSL_CERT_DIR', None)\n"
+            "    lb.configure_windows_safe_default_ssl_context()\n"
+            "finally:\n"
+            "    sys.platform = orig_platform\n"
+            "assert lb._TRUSTSTORE_INJECTED, 'truststore injection should succeed'\n"
             "assert 'requests' not in sys.modules, 'requests should not be imported eagerly'\n"
             "import requests\n"
             "import requests.adapters as ra\n"
