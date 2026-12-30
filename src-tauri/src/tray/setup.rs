@@ -11,6 +11,32 @@ use crate::{
     window, TrayMenuState, DEFAULT_SHELL_LOCALE, TRAY_ID,
 };
 
+#[cfg(windows)]
+fn sync_toggle_label_on_minimize(app_handle: &AppHandle) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tauri::WindowEvent;
+
+    let Some(window) = app_handle.get_webview_window("main") else {
+        return;
+    };
+    let was_minimized = AtomicBool::new(window.is_minimized().unwrap_or(false));
+    let main_window = window.clone();
+    let app_handle = app_handle.clone();
+    window.on_window_event(move |event| {
+        // The Windows tray menu can open before Tauri dispatches the tray click.
+        // Refresh the menu as soon as the window enters or leaves minimization.
+        if !matches!(event, WindowEvent::Resized(_)) {
+            return;
+        }
+        let Ok(minimized) = main_window.is_minimized() else {
+            return;
+        };
+        if was_minimized.swap(minimized, Ordering::Relaxed) != minimized {
+            labels::update_tray_menu_labels(&app_handle, DEFAULT_SHELL_LOCALE, append_desktop_log);
+        }
+    });
+}
+
 pub fn setup_tray(app_handle: &AppHandle) -> Result<(), String> {
     let locale = shell_locale::resolve_shell_locale(
         DEFAULT_SHELL_LOCALE,
@@ -22,11 +48,11 @@ pub fn setup_tray(app_handle: &AppHandle) -> Result<(), String> {
         .autolaunch()
         .is_enabled()
         .unwrap_or(desktop_settings.launch_at_login);
-    let main_window_visible = app_handle
+    let hide_on_toggle = app_handle
         .get_webview_window("main")
-        .and_then(|window| window.is_visible().ok())
+        .and_then(|window| window::actions::should_hide_main_window(&window).ok())
         .unwrap_or(true);
-    let toggle_label = if main_window_visible {
+    let toggle_label = if hide_on_toggle {
         shell_texts.tray_hide
     } else {
         shell_texts.tray_show
@@ -189,6 +215,9 @@ pub fn setup_tray(app_handle: &AppHandle) -> Result<(), String> {
     tray_builder
         .build(app_handle)
         .map_err(|error| format!("Failed to create tray icon: {error}"))?;
+
+    #[cfg(windows)]
+    sync_toggle_label_on_minimize(app_handle);
 
     labels::update_tray_menu_labels(app_handle, DEFAULT_SHELL_LOCALE, append_desktop_log);
     Ok(())

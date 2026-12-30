@@ -40,6 +40,14 @@ where
     if let Err(error) = window.unminimize() {
         log(&format!("failed to unminimize main window: {error}"));
     }
+    #[cfg(windows)]
+    match super::windows_placement::recover_offscreen_window(&window) {
+        Ok(true) => log("recovered off-screen main window position"),
+        Ok(false) => {}
+        Err(error) => log(&format!(
+            "failed to recover off-screen main window: {error}"
+        )),
+    }
     if let Err(error) = window.show() {
         log(&format!("failed to show main window: {error}"));
     }
@@ -56,6 +64,24 @@ where
         log("hide_main_window skipped: main window not found");
         return;
     };
+    #[cfg(windows)]
+    {
+        // Tao's Windows is_minimized() calls IsIconic directly. After a system
+        // minimize that skips SC_MINIMIZE, reapplying minimize() synchronizes
+        // Tao's cached flag without restoring the window. This protects the
+        // restore rectangle when hide() updates the window style. Still try to
+        // hide if the synchronization fails.
+        if let Err(error) = window.is_minimized().and_then(|minimized| {
+            if minimized {
+                window.minimize()?;
+            }
+            Ok(())
+        }) {
+            log(&format!(
+                "failed to sync minimized state before hiding main window: {error}"
+            ));
+        }
+    }
     if let Err(error) = window.hide() {
         log(&format!("failed to hide main window: {error}"));
     }
