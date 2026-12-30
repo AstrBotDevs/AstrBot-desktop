@@ -3,7 +3,7 @@ use tauri::{
     AppHandle, Manager,
 };
 
-use crate::{runtime_paths, shell_locale, tray::actions, TrayMenuState};
+use crate::{runtime_paths, shell_locale, tray::actions, window, TrayMenuState};
 
 fn set_menu_text_safe<F>(item: &MenuItem<tauri::Wry>, text: &str, item_name: &str, log: F)
 where
@@ -65,7 +65,7 @@ pub fn update_tray_menu_labels_with_visibility<F>(
     } else {
         app_handle
             .get_webview_window("main")
-            .and_then(|window| window.is_visible().ok())
+            .and_then(|window| window::actions::should_hide_main_window(&window).ok())
             .unwrap_or(true)
     };
 
